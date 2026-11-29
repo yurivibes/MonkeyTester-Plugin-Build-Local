@@ -7,6 +7,8 @@ v1.27). It also records git's smart-HTTP discovery request
 (/<owner>/<repo>.git/info/refs) so tests can see the credentials git sent, and
 answers it 404. No network access beyond 127.0.0.1.
 """
+import base64
+import hashlib
 import json
 import threading
 import urllib.parse
@@ -27,21 +29,30 @@ class State:
         self.repos = {}
         self.tree_page_size = 1000
         self.fail_user = None           # HTTP status for GET /user
+        self.fail_blobs = False         # answer GET .../git/blobs/<sha> with 500
+        self.blobs = {}                 # blob sha -> file text (files given with content)
         branches = [f"feat/b{i:02d}" for i in range(60)] + ["master", "develop"]
         self.add_repo(REPO, {b: list(DEFAULT_FILES) for b in branches})
 
     def add_repo(self, repo, branches, default="master"):
-        """branches: {name: [file paths]}."""
+        """branches: {name: [file paths]} or {name: {file path: text}}."""
         self.repos[repo] = {"default": default, "branches": branches}
 
 
-def tree_entries(files):
+def tree_entries(files, blobs=None):
+    """Tree entries; with file texts (a dict) blob shas are content-addressed
+    like git and the texts are registered in `blobs`."""
     dirs, out = set(), []
     for path in files:
         parts = path.split("/")
         for i in range(1, len(parts)):
             dirs.add("/".join(parts[:i]))
-        out.append({"path": path, "mode": "100644", "type": "blob", "sha": "b" * 40, "size": 10})
+        blob = "b" * 40
+        if isinstance(files, dict):
+            blob = hashlib.sha1(("blob:" + files[path]).encode()).hexdigest()
+            if blobs is not None:
+                blobs[blob] = files[path]
+        out.append({"path": path, "mode": "100644", "type": "blob", "sha": blob, "size": 10})
     out += [{"path": d, "mode": "040000", "type": "tree", "sha": "t" * 40} for d in dirs]
     return sorted(out, key=lambda e: e["path"])
 
@@ -112,12 +123,20 @@ class FakeGitea(BaseHTTPRequestHandler):
             if any(f.startswith(fpath + "/") for f in branches[ref]):
                 return self.reply(200, [{"type": "dir", "name": "x"}])
             return self.reply(404, {"message": "GetContentsOrList", "errors": []})
+        if rest[:2] == ["git", "blobs"] and len(rest) == 3:
+            if st.fail_blobs:
+                return self.reply(500, {"message": "boom"})
+            if rest[2] not in st.blobs:
+                return self.reply(404, {"message": "object does not exist"})
+            raw = st.blobs[rest[2]].encode()
+            return self.reply(200, {"sha": rest[2], "size": len(raw), "encoding": "base64",
+                                    "content": base64.b64encode(raw).decode(), "url": "http://gitea/blob"})
         if rest[:2] == ["git", "trees"]:
             ref = "/".join(rest[2:])
             if ref not in branches:
                 # Gitea 1.27: GetTreeBySHA -> 400 "sha not found [<ref>]"
                 return self.reply(400, {"message": f"sha not found [{ref}]", "url": "http://gitea/api/swagger"})
-            tree = tree_entries(branches[ref])
+            tree = tree_entries(branches[ref], st.blobs)
             page = int(query.get("page", ["1"])[0])
             per = min(int(query.get("per_page", ["1000"])[0]), st.tree_page_size)
             start, end = per * (page - 1), per * page
