@@ -429,7 +429,7 @@ class Plugin:
             raise PluginError(f"this host can't build {', '.join(cant)} (it builds: {builds})")
         cfg = self.configured(need_viewer=True)
         src = self.source(cfg)
-        info = source_call(src.list_cases, cfg, repo, branch)
+        info = source_call(src.list_cases, cfg, repo, branch, False)  # no devices: recipes only
         missing = [p for p in platforms if (info.get("recipes") or {}).get(p) is False]
         if missing:
             raise PluginError(f"{branch} has no {', '.join(RECIPES[p] for p in missing)} "

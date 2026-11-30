@@ -8,7 +8,10 @@ same functions, all READ-ONLY (the token only needs to read the repo):
   check_token(forge_url, token)       -> the token's user login
   check_repo(cfg, repo, branch)       -> contract GET /repos/<o>/<r> body
   list_branches(cfg, repo)            -> contract GET /repos/<o>/<r>/branches body
-  list_cases(cfg, repo, ref)          -> contract GET /repos/<o>/<r>/cases body
+  list_cases(cfg, repo, ref, devices=True)
+                                      -> contract GET /repos/<o>/<r>/cases body;
+                                         devices=False skips reading the cases'
+                                         INSTRUCTION.txt (no `devices` key)
   clone_url(cfg, repo)                -> the git URL to fetch from
   git_auth_config(cfg, repo)          -> [(git config key, value)] carrying the token,
                                          passed per command via GIT_CONFIG_* env,
@@ -20,7 +23,11 @@ Standard library only.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 PLATFORMS = ("android", "ios")
 RECIPES = {"android": ".monkeytester/build-android.sh", "ios": ".monkeytester/build-ios.sh"}
@@ -55,6 +62,114 @@ def cases_from_tree(entries):
                 and entry.get("type") == "blob" and CASE_RE.match(parts[1]):
             cases.add(parts[1])
     return sorted(cases)
+
+
+# Header keys of INSTRUCTION.txt (MonkeyTester's test runner,
+# _parse_instruction_header_keys). The header ends at the first line that is
+# not blank, not a # comment and not `<known key>: value`.
+INSTRUCTION_HEADER_KEYS = ("mode", "clear_data", "reinstall_app", "device")
+DEVICE_FETCH_WORKERS = 8
+_DEVICE_CACHE_MAX = 4096
+_device_cache = {}          # blob sha -> [DEVICE values]; blobs are content-addressed
+_device_cache_lock = threading.Lock()
+
+
+def device_lines(content):
+    """The raw values after `DEVICE:` in an INSTRUCTION.txt header, in file
+    order, whitespace-trimmed. Not interpreted: the viewer parses them.
+
+    Mirrors the runner's header parser: the key is case-insensitive and the
+    header stops at the first line that isn't blank, a # comment or a known
+    `KEY: value` line."""
+    values = []
+    for line in content.strip().split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition(":")
+        key = key.strip().lower()
+        if not sep or key not in INSTRUCTION_HEADER_KEYS:
+            break
+        if key == "device":
+            values.append(value.strip())
+    return values
+
+
+def decode_text(raw):
+    """File bytes -> text the way the runner reads them (UTF-8; bad bytes replaced)."""
+    return raw.decode("utf-8", "replace")
+
+
+def instruction_blobs(entries):
+    """{case: blob sha} for mt-tests/<case>/INSTRUCTION.txt in a git tree listing."""
+    blobs = {}
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        parts = (entry.get("path") or "").split("/")
+        if len(parts) == 3 and parts[0] == CASES_DIR and parts[2] == "INSTRUCTION.txt" \
+                and entry.get("type") == "blob" and CASE_RE.match(parts[1]) and entry.get("sha"):
+            blobs[parts[1]] = entry["sha"]
+    return blobs
+
+
+def _cached_devices(sha):
+    with _device_cache_lock:
+        return _device_cache.get(sha)
+
+
+def _cache_devices(sha, values):
+    with _device_cache_lock:
+        if len(_device_cache) >= _DEVICE_CACHE_MAX:
+            _device_cache.clear()
+        _device_cache[sha] = values
+
+
+def case_devices(blobs, fetch_blob):
+    """{case: [DEVICE values]} for {case: blob sha}, or None when any
+    INSTRUCTION.txt couldn't be read (the response then leaves `devices` out,
+    which the contract reads as "unknown").
+
+    fetch_blob(sha) -> file bytes, or None on failure. Blobs not cached yet
+    are fetched in parallel; results are cached by blob sha (a sha always
+    names the same content, so a cached answer can't go stale)."""
+    out, missing = {}, {}
+    for case, sha in blobs.items():
+        cached = _cached_devices(sha)
+        if cached is not None:
+            out[case] = list(cached)
+        else:
+            missing.setdefault(sha, []).append(case)
+
+    def read(sha):
+        try:
+            raw = fetch_blob(sha)
+        except SourceError:
+            return sha, None
+        return sha, None if raw is None else device_lines(decode_text(raw))
+
+    if missing:
+        workers = min(DEVICE_FETCH_WORKERS, len(missing))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for sha, values in pool.map(read, list(missing)):
+                if values is None:
+                    return None
+                _cache_devices(sha, values)
+                for case in missing[sha]:
+                    out[case] = list(values)
+    return dict(sorted(out.items()))
+
+
+def decode_base64_content(payload):
+    """File bytes from a contents/blobs API answer ({"content", "encoding":
+    "base64"}), or None when it carries no base64 content."""
+    if not isinstance(payload, dict) or payload.get("encoding") != "base64" \
+            or not isinstance(payload.get("content"), str):
+        return None
+    try:
+        return base64.b64decode(payload["content"])
+    except (ValueError, binascii.Error):
+        return None
 
 
 def recipes_from_tree(entries):

@@ -8,6 +8,7 @@ GHES URL handling is exercised too. It records git's smart-HTTP discovery
 request (/<owner>/<repo>.git/info/refs) and answers it 404. No network access:
 it binds 127.0.0.1 on a free port.
 """
+import base64
 import hashlib
 import json
 import threading
@@ -29,6 +30,8 @@ class FakeGitHub:
         self.requests = []      # (method, path, query dict, lower-cased headers dict)
         self.git_requests = []  # (path, lower-cased headers dict)
         self.lock = threading.Lock()
+        self.blobs = {}         # blob sha -> file text (files given with content)
+        self.fail_blobs = False  # answer GET .../git/blobs/<sha> with 500
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
 
@@ -47,7 +50,7 @@ class FakeGitHub:
         self.server.server_close()
 
     def add_repo(self, repo, default="master", branches=None, truncated=False, users=None):
-        """branches: {name: [file paths]}."""
+        """branches: {name: [file paths]} or {name: {file path: text}}."""
         branches = branches or {default: [*RECIPES, "README.md"]}
         self.repos[repo] = {"default_branch": default, "branches": branches,
                             "truncated": truncated, "users": users or {"ci-bot", "reader"}}
@@ -67,14 +70,23 @@ class FakeGitHub:
                 return name, files
         return None
 
-    @staticmethod
-    def _tree_entries(files):
+    def blob_sha(self, path, files):
+        """A file's blob sha: content-addressed like git when the branch gives
+        file texts (and registered in self.blobs), else derived from the path."""
+        if isinstance(files, dict):
+            blob = sha("blob:" + files[path])
+            self.blobs[blob] = files[path]
+            return blob
+        return sha(path)
+
+    def _tree_entries(self, files):
         dirs, out = set(), []
         for path in files:
             parts = path.split("/")
             for i in range(1, len(parts)):
                 dirs.add("/".join(parts[:i]))
-            out.append({"path": path, "mode": "100644", "type": "blob", "sha": sha(path), "size": 10})
+            out.append({"path": path, "mode": "100644", "type": "blob", "sha": self.blob_sha(path, files),
+                        "size": 10})
         out += [{"path": d, "mode": "040000", "type": "tree", "sha": sha(d)} for d in dirs]
         return sorted(out, key=lambda e: e["path"])
 
@@ -156,6 +168,14 @@ class FakeGitHub:
                     if info["truncated"]:
                         return self._send(200, {"sha": rest[2], "tree": entries[:2], "truncated": True})
                     return self._send(200, {"sha": rest[2], "tree": entries, "truncated": False})
+                if len(rest) == 3 and rest[:2] == ["git", "blobs"]:
+                    if fake.fail_blobs:
+                        return self._send(500, {"message": "Server Error"})
+                    if rest[2] not in fake.blobs:
+                        return self._send(404, {"message": "Not Found"})
+                    raw = fake.blobs[rest[2]].encode()
+                    return self._send(200, {"sha": rest[2], "size": len(raw), "encoding": "base64",
+                                            "content": base64.encodebytes(raw).decode()})
                 if rest and rest[0] == "contents":
                     path = "/".join(rest[1:])
                     found = fake._resolve(repo, query.get("ref") or info["default_branch"])
@@ -163,9 +183,11 @@ class FakeGitHub:
                         return self._send(404, {"message": "No commit found for the ref"})
                     files = found[1]
                     if path in files:
+                        text = files[path] if isinstance(files, dict) else ""
                         return self._send(200, {"type": "file", "name": path.split("/")[-1], "path": path,
-                                                "sha": sha(path), "size": 10, "encoding": "base64",
-                                                "content": ""})
+                                                "sha": fake.blob_sha(path, files), "size": len(text),
+                                                "encoding": "base64",
+                                                "content": base64.encodebytes(text.encode()).decode()})
                     children = {}
                     for f in files:
                         if f.startswith(path + "/"):

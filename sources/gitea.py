@@ -14,7 +14,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from sources import PLATFORMS, RECIPES, SourceError, cases_from_tree, override_url, recipes_from_tree, require_http
+from sources import (PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree, decode_base64_content,
+                     instruction_blobs, override_url, recipes_from_tree, require_http)
 
 KIND = "gitea"
 LABEL = "Gitea"
@@ -188,8 +189,20 @@ def list_branches(cfg, repo):
     return {"repo": repo, "default": default, "branches": names}
 
 
-def list_cases(cfg, repo, ref):
-    """{repo, ref, cases, recipes} for that branch. Unknown branch -> not_found."""
+def _read_blob(cfg, repo, sha):
+    """A blob's bytes (GET /repos/{o}/{r}/git/blobs/{sha}), or None on failure."""
+    status, payload = _get(cfg, f"{_repo_path(repo)}/git/blobs/{_ref(sha)}")
+    if status != 200:
+        return None
+    return decode_base64_content(payload)
+
+
+def list_cases(cfg, repo, ref, devices=True):
+    """{repo, ref, cases, recipes[, devices]} for that branch. Unknown branch -> not_found.
+
+    devices: {case: [raw DEVICE values]} from each case's INSTRUCTION.txt
+    header, read in parallel as blobs named by the tree (cached by blob sha).
+    Left out when devices=False or when a file couldn't be read."""
     entries = []
     for page in range(1, TREE_MAX_PAGES + 1):
         status, payload = _get(cfg, f"{_repo_path(repo)}/git/trees/{_ref(ref)}",
@@ -203,4 +216,12 @@ def list_cases(cfg, repo, ref):
         entries += payload.get("tree") or []
         if not payload.get("truncated"):
             break
-    return {"repo": repo, "ref": ref, "cases": cases_from_tree(entries), "recipes": recipes_from_tree(entries)}
+    cases = cases_from_tree(entries)
+    out = {"repo": repo, "ref": ref, "cases": cases, "recipes": recipes_from_tree(entries)}
+    if devices:
+        blobs = instruction_blobs(entries)
+        found = case_devices({case: blobs[case] for case in cases if case in blobs},
+                             lambda sha: _read_blob(cfg, repo, sha))
+        if found is not None and set(found) == set(cases):
+            out["devices"] = found
+    return out

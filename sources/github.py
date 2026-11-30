@@ -21,8 +21,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from sources import (CASE_RE, CASES_DIR, PLATFORMS, RECIPES, SourceError, cases_from_tree, override_url,
-                     recipes_from_tree, require_http)
+from sources import (CASE_RE, CASES_DIR, PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree,
+                     decode_base64_content, instruction_blobs, override_url, recipes_from_tree, require_http)
 
 KIND = "github"
 LABEL = "GitHub"
@@ -229,25 +229,41 @@ def _branch_commit(cfg, repo, ref):
 
 def _cases_from_contents(cfg, repo, sha):
     """Fallback when the recursive tree is truncated: list mt-tests/ and check
-    each folder for INSTRUCTION.txt through the contents API."""
+    each folder for INSTRUCTION.txt through the contents API.
+
+    Returns (cases, {case: (blob sha, file bytes or None)}): the contents API
+    answer already carries the file, so `devices` costs no extra request here."""
     status, payload = _call(cfg, "GET", f"/repos/{repo}/contents/{CASES_DIR}", params={"ref": sha})
     if status == 404:
-        return []
+        return [], {}
     if status != 200 or not isinstance(payload, list):
         raise _refused(f"Listing {CASES_DIR}/ failed", status, payload)
     dirs = sorted(e["name"] for e in payload
                   if isinstance(e, dict) and e.get("type") == "dir" and CASE_RE.match(e.get("name") or ""))
-    cases = []
+    cases, files = [], {}
     for name in dirs[:MAX_FALLBACK_CASES]:
         status, entry = _call(cfg, "GET", f"/repos/{repo}/contents/{CASES_DIR}/{_q(name)}/INSTRUCTION.txt",
                               params={"ref": sha})
         if status == 200 and isinstance(entry, dict) and entry.get("type") == "file":
             cases.append(name)
-    return cases
+            files[name] = (entry.get("sha") or "", decode_base64_content(entry))
+    return cases, files
 
 
-def list_cases(cfg, repo, ref):
-    """{repo, ref, cases, recipes} for one branch. Unknown branch -> not_found."""
+def _read_blob(cfg, repo, blob_sha):
+    """A blob's bytes (GET /repos/{o}/{r}/git/blobs/{sha}), or None on failure."""
+    status, payload = _call(cfg, "GET", f"/repos/{repo}/git/blobs/{_q(blob_sha)}")
+    if status != 200:
+        return None
+    return decode_base64_content(payload)
+
+
+def list_cases(cfg, repo, ref, devices=True):
+    """{repo, ref, cases, recipes[, devices]} for one branch. Unknown branch -> not_found.
+
+    devices: {case: [raw DEVICE values]} from each case's INSTRUCTION.txt
+    header, read in parallel as blobs named by the tree (cached by blob sha).
+    Left out when devices=False or when a file couldn't be read."""
     sha, tree_sha = _branch_commit(cfg, repo, ref)
     status, payload = _call(cfg, "GET", f"/repos/{repo}/git/trees/{_q(tree_sha or sha)}",
                             params={"recursive": "1"})
@@ -255,9 +271,20 @@ def list_cases(cfg, repo, ref):
         raise _refused(f"Reading the tree of {ref} failed", status, payload)
     entries = payload.get("tree") or []
     if payload.get("truncated"):
-        cases = _cases_from_contents(cfg, repo, sha or ref)
+        cases, files = _cases_from_contents(cfg, repo, sha or ref)
         recipes = {p: has_file(cfg, repo, RECIPES[p], sha or ref) for p in PLATFORMS}
+        blobs = {case: blob for case, (blob, _) in files.items()}
+        inline = {blob: raw for blob, raw in files.values() if blob and raw is not None}
     else:
         cases = cases_from_tree(entries)
         recipes = recipes_from_tree(entries)
-    return {"repo": repo, "ref": ref, "cases": cases, "recipes": recipes}
+        blobs, inline = instruction_blobs(entries), {}
+    out = {"repo": repo, "ref": ref, "cases": cases, "recipes": recipes}
+    if devices:
+        found = None
+        if all(blobs.get(case) for case in cases):
+            found = case_devices({case: blobs[case] for case in cases},
+                                 lambda blob: inline[blob] if blob in inline else _read_blob(cfg, repo, blob))
+        if found is not None:
+            out["devices"] = found
+    return out

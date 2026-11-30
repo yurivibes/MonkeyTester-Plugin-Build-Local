@@ -134,10 +134,44 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
 | `GET /template?platform=` | example `.monkeytester/build-<platform>.sh` |
 | `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch) |
 | `GET /repos/<owner>/<repo>/branches` | the repo's branches |
-| `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref |
+| `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, and each case's `DEVICE` lines (`devices`, see below) |
 | `POST /builds` | queue a build; `GET /builds/<ref>` its status |
 | `GET /builds/<ref>/log?offset=` | the build log from `offset` |
 | `POST /builds/<ref>/cancel` | stop a queued or running build |
+
+### Cases and their DEVICE lines
+
+`GET /repos/<owner>/<repo>/cases?ref=<branch>` answers:
+
+```json
+{
+  "repo": "owner/App",
+  "ref": "master",
+  "cases": ["login", "onboarding"],
+  "recipes": {"android": true, "ios": true},
+  "devices": {
+    "login": ["ios, physical", "android, virtual = MT_Pixel"],
+    "onboarding": []
+  }
+}
+```
+
+A case is a folder `mt-tests/<case>/` holding `INSTRUCTION.txt`. `devices` maps
+each case to the raw text after `DEVICE:` on every `DEVICE` line in that file's
+header, in file order, trimmed. A case without a `DEVICE` line maps to `[]`. The
+header is the run of `KEY: value` lines at the top of the file (`MODE`,
+`CLEAR_DATA`, `REINSTALL_APP`, `DEVICE`; the key is case-insensitive; blank
+lines and `#` lines are allowed) and ends at the first other line, the same way
+the MonkeyTester runner reads it. The plugin passes the values through without
+interpreting them; the viewer parses them.
+
+The plugin reads every `INSTRUCTION.txt` as a git blob named by the branch's
+tree, in parallel, and caches the result by blob sha, so a later listing only
+reads files that changed. On GitHub, when the recursive tree is truncated, the
+contents-API answers it already makes carry the files, so no extra request is
+needed. If any file can't be read, `devices` is left out of the answer, which
+the contract reads as "unknown" (the cases list still comes back).
+`POST /builds` does not read these files.
 
 `/docs` reads `README.md` next to `build_plugin.py` at request time. The
 launchd/systemd units run from the checkout and the Nix flake copies every

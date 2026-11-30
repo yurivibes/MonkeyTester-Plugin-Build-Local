@@ -630,6 +630,146 @@ class GithubApiTests(PluginCase):
         self.assertEqual(sorted(body["branches"]), sorted(FIXTURE_BRANCHES))
 
 
+# ─── `devices` on GET /repos/<o>/<r>/cases (DEVICE lines of INSTRUCTION.txt) ───
+
+DEVICE_CASE_FILES = {
+    "README.md": "app", ANDROID_RECIPE: ANDROID_OK, IOS_RECIPE: IOS_OK,
+    "mt-tests/onboarding/INSTRUCTION.txt": ("# which devices\n"
+                                            "MODE: once\n"
+                                            "DEVICE: ios, physical\n"
+                                            "\n"
+                                            "device:   android, virtual = MT_Pixel  \n"
+                                            "Open the app.\n"
+                                            "DEVICE: ios, virtual\n"),
+    "mt-tests/login/INSTRUCTION.txt": "DEVICE: ios, physical\nDEVICE: android, virtual = MT_Pixel\nLog in.\n",
+    "mt-tests/plain/INSTRUCTION.txt": "Just steps, no header.\nDEVICE: ios, physical\n",
+    "mt-tests/twin/INSTRUCTION.txt": "DEVICE: ios, physical\nDEVICE: android, virtual = MT_Pixel\nLog in.\n",
+}
+DEVICES_WANTED = {
+    "login": ["ios, physical", "android, virtual = MT_Pixel"],
+    "onboarding": ["ios, physical", "android, virtual = MT_Pixel"],
+    "plain": [],
+    "twin": ["ios, physical", "android, virtual = MT_Pixel"],
+}
+
+
+class DeviceLinesUnitTests(unittest.TestCase):
+    def test_values_in_file_order_trimmed_and_raw(self):
+        text = "DEVICE: iOS, Virtual = iPhone 16 Pro, iPhone SE\n  Device :  android, physical  \nsteps"
+        self.assertEqual(sources.device_lines(text),
+                         ["iOS, Virtual = iPhone 16 Pro, iPhone SE", "android, physical"])
+
+    def test_header_allows_blank_comment_and_other_keys(self):
+        text = "\n# comment\nMODE: once\nCLEAR_DATA: first\n\nDEVICE: ios, physical\nREINSTALL_APP: true\nDEVICE: x\n"
+        self.assertEqual(sources.device_lines(text), ["ios, physical", "x"])
+
+    def test_header_stops_at_first_non_header_line(self):
+        self.assertEqual(sources.device_lines("Tap Start.\nDEVICE: ios, physical\n"), [])
+        self.assertEqual(sources.device_lines("DEVICE: a\nNOTE: hi\nDEVICE: b\n"), ["a"])
+        self.assertEqual(sources.device_lines("DEVICE ios\nDEVICE: b\n"), [])
+
+    def test_no_device_line_or_empty_file(self):
+        self.assertEqual(sources.device_lines("MODE: once\nsteps\n"), [])
+        self.assertEqual(sources.device_lines(""), [])
+
+    def test_crlf_and_empty_value(self):
+        self.assertEqual(sources.device_lines("DEVICE: ios, physical\r\nDEVICE:\r\nsteps\r\n"),
+                         ["ios, physical", ""])
+
+    def test_case_devices_dedupes_and_caches_by_blob_sha(self):
+        sources._device_cache.clear()
+        fetched = []
+
+        def fetch(sha):
+            fetched.append(sha)
+            return {"s1": b"DEVICE: ios, physical\n", "s2": b"steps\n"}[sha]
+
+        self.assertEqual(sources.case_devices({"b": "s1", "a": "s1", "c": "s2"}, fetch),
+                         {"a": ["ios, physical"], "b": ["ios, physical"], "c": []})
+        self.assertEqual(sorted(fetched), ["s1", "s2"])
+        self.assertEqual(sources.case_devices({"x": "s1"}, fetch), {"x": ["ios, physical"]})
+        self.assertEqual(len(fetched), 2)
+
+    def test_case_devices_is_none_when_a_file_cannot_be_read(self):
+        sources._device_cache.clear()
+        self.assertIsNone(sources.case_devices({"a": "s1", "b": "s2"},
+                                               lambda sha: b"DEVICE: x" if sha == "s1" else None))
+
+
+class CaseDevicesApiTests(PluginCase):
+    """devices on the cases route, for both code hosts."""
+
+    def setUp(self):
+        super().setUp()
+        sources._device_cache.clear()
+        self.addCleanup(sources._device_cache.clear)
+        self.gs.add_repo(REPO, {"master": dict(DEVICE_CASE_FILES)})
+        self.gh.add_repo(REPO, default="master", branches={"master": dict(DEVICE_CASE_FILES)})
+        self.start_plugin()
+
+    def gitea_blob_calls(self):
+        return [c for c in self.gs.calls if "/git/blobs/" in c[1]]
+
+    def test_gitea_cases_carry_devices(self):
+        self.configure()
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
+        self.assertEqual(body["devices"], DEVICES_WANTED)
+        # login and twin have the same content (one blob): 3 reads, not 4.
+        self.assertEqual(len(self.gitea_blob_calls()), 3)
+        status, again = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(again["devices"], DEVICES_WANTED)
+        self.assertEqual(len(self.gitea_blob_calls()), 3, "second listing is served from the blob cache")
+
+    def test_gitea_unreadable_file_leaves_devices_out(self):
+        self.configure()
+        self.gs.fail_blobs = True
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
+        self.assertNotIn("devices", body)
+
+    def test_branch_without_cases_has_empty_devices(self):
+        self.configure()
+        self.gs.add_repo(REPO, {"master": {"README.md": "x", ANDROID_RECIPE: ANDROID_OK}})
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual((body["cases"], body["devices"]), ([], {}))
+
+    def test_build_request_does_not_read_instruction_files(self):
+        self.configure()
+        status, body = self.call("POST", "/builds", {"repo": REPO, "branch": "master", "platforms": ["android"],
+                                                     "cases": [], "request_id": "build_dev000000000"})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(self.gitea_blob_calls(), [])
+
+    def test_github_cases_carry_devices(self):
+        self.configure_gh()
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["devices"], DEVICES_WANTED)
+        self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 3)
+        self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 3)
+
+    def test_github_unreadable_file_leaves_devices_out(self):
+        self.configure_gh()
+        self.gh.fail_blobs = True
+        status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
+        self.assertNotIn("devices", body)
+
+    def test_github_truncated_tree_uses_contents_answers(self):
+        self.configure_gh()
+        self.gh.add_repo("ci-bot/Trunc-App", default="master", branches={"master": dict(DEVICE_CASE_FILES)},
+                         truncated=True)
+        status, body = self.call("GET", "/repos/ci-bot/Trunc-App/cases?ref=master")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["devices"], DEVICES_WANTED)
+        self.assertEqual(self.gh.calls("GET", "/git/blobs/"), [], "the contents answers already hold the files")
+
+
 class FixtureCase(PluginCase):
     """PluginCase plus fixture git repos served as file:// clones (no git server)."""
 
