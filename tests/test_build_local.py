@@ -301,7 +301,7 @@ class PlatformGuardTests(PluginCase):
         self.assertEqual(body["plugin"], {"name": "build-local", "version": build_plugin.PLUGIN_VERSION})
         self.assertEqual(body["platforms"], ["android"])
         self.assertEqual(body["recipes"], dict(RECIPES))
-        self.assertEqual(body["capabilities"], ["logs", "cancel"])
+        self.assertEqual(body["capabilities"], ["logs", "cancel", "write_tests"])
         self.assertEqual(body["queue"], {"running": None, "waiting": 0})
         self.assertIsNone(body["error"])
 

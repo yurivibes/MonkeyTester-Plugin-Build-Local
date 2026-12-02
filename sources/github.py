@@ -1,8 +1,9 @@
-"""GitHub (github.com and GitHub Enterprise Server), read-only (build-local
-source): token
+"""GitHub (github.com and GitHub Enterprise Server) build-local source: token
 check, repo + default branch, branch exists, branches with paging, cases and
 build scripts from the git tree (contents-API fallback when the tree is
-truncated). No Actions, no write access needed.
+truncated). No Actions. All read-only except write_tests (POST
+/repos/<o>/<r>/tests), which pushes one commit on a new branch through the git
+data API (trees, commits, refs) and opens a pull request.
 
 forge_url is the REST API base: https://api.github.com for github.com, or
 https://<host>/api/v3 for GitHub Enterprise Server. normalize_url() turns
@@ -22,7 +23,8 @@ import urllib.parse
 import urllib.request
 
 from sources import (CASE_RE, CASES_DIR, PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree,
-                     decode_base64_content, instruction_blobs, override_url, recipes_from_tree, require_http)
+                     check_test_paths, decode_base64_content, forbidden, instruction_blobs, override_url,
+                     recipes_from_tree, require_http, test_files)
 
 KIND = "github"
 LABEL = "GitHub"
@@ -66,8 +68,10 @@ def web_base(forge_url):
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def api(base, token, method, path, params=None, timeout=20):
+def api(base, token, method, path, params=None, timeout=20, body=None):
     """Call the GitHub REST API. Returns (status, parsed JSON or None).
+
+    body: sent as JSON when not None.
 
     Raises SourceError(forge_unreachable) when GitHub can't be reached. Never puts
     the token in a message.
@@ -82,7 +86,11 @@ def api(base, token, method, path, params=None, timeout=20):
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(require_http(full), headers=headers, method=method)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(require_http(full), data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - require_http: http(s) only
             status, raw = resp.status, resp.read()
@@ -288,3 +296,64 @@ def list_cases(cfg, repo, ref, devices=True):
         if found is not None:
             out["devices"] = found
     return out
+
+
+# ─── POST /repos/<o>/<r>/tests (capability write_tests) ───
+
+def _path_state(cfg, repo, path, ref):
+    """"file", "dir" or None (missing) for a path on ref (contents API)."""
+    quoted = "/".join(_q(p) for p in path.split("/"))
+    status, payload = _call(cfg, "GET", f"/repos/{repo}/contents/{quoted}", params={"ref": ref})
+    if status == 404:
+        return None
+    if status != 200:
+        raise _refused(f"Checking {path} failed", status, payload)
+    if isinstance(payload, list):
+        return "dir"
+    return "file" if isinstance(payload, dict) and payload.get("type") == "file" else "dir"
+
+
+def _write(cfg, repo, what, path, body, ok=(201,)):
+    """A write call: the answer on success; 401/403/404 -> forbidden (the repo
+    is readable, so a refused write means the token lacks push rights)."""
+    status, payload = _call(cfg, "POST", path, body=body)
+    if status in ok and isinstance(payload, dict):
+        return payload
+    if status in (401, 403, 404):
+        raise forbidden(LABEL, what, status, _message(status, payload))
+    raise _refused(what, status, payload)
+
+
+def write_tests(cfg, repo, req):
+    """Push the recorded test (and a new case's INSTRUCTION.txt) as ONE commit
+    on a new branch from req["base"] and open a pull request into base.
+
+    Unknown base -> unknown_branch; missing case -> unknown_case; existing
+    case/file -> case_exists/file_exists; refused write -> forbidden."""
+    base, branch = req["base"], req["branch"]
+    try:
+        sha, tree_sha = _branch_commit(cfg, repo, base)
+    except SourceError as e:
+        if e.code != "not_found":
+            raise
+        raise SourceError(f"Branch {base} not found in {repo}", "unknown_branch", 404, 404) from None
+    check_test_paths(req, lambda path: _path_state(cfg, repo, path, sha))
+    entries = [{"path": path, "mode": "100644", "type": "blob", "content": text}
+               for path, text in test_files(req).items()]
+    tree = _write(cfg, repo, "Creating the tree failed", f"/repos/{repo}/git/trees",
+                  {"base_tree": tree_sha, "tree": entries})
+    commit = _write(cfg, repo, "Creating the commit failed", f"/repos/{repo}/git/commits",
+                    {"message": req["title"], "tree": tree.get("sha"), "parents": [sha]})
+    _write(cfg, repo, f"Creating branch {branch} failed", f"/repos/{repo}/git/refs",
+           {"ref": f"refs/heads/{branch}", "sha": commit.get("sha")})
+    try:
+        pr = _write(cfg, repo, "Opening the pull request failed", f"/repos/{repo}/pulls",
+                    {"title": req["title"], "head": branch, "base": base, "body": req["body"]})
+    except SourceError:
+        # Best effort: don't leave a branch without a pull request behind.
+        try:
+            _call(cfg, "DELETE", f"/repos/{repo}/git/refs/heads/{branch}")
+        except SourceError:
+            pass
+        raise
+    return {"ok": True, "branch": branch, "pr_url": pr.get("html_url") or "", "pr_number": pr.get("number")}

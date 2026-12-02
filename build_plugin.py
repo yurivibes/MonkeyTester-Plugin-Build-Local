@@ -2,7 +2,9 @@
 (BUILD_PLUGIN_API.md, contract_version 1).
 
 The viewer's Build & Test page asks this plugin for a repo's branches and test
-cases and to build a branch. The plugin reads the repo from Gitea or GitHub with
+cases and to build a branch; the Devices page's Record test asks it to open a
+pull request adding a recorded test (POST /repos/<o>/<r>/tests, capability
+write_tests). The plugin reads the repo from Gitea or GitHub with
 a read-only token, fetches the branch with git, runs the app repo's
 `.monkeytester/build-<platform>.sh` here (Android and iOS on a Mac, Android
 only on Linux) and uploads the apps to the viewer with the viewer's submit.py.
@@ -68,7 +70,7 @@ PLUGIN_VERSION = "0.1.0"
 DEFAULT_PORT = 8094
 CONTRACT = "monkeytester-build-plugin"
 CONTRACT_VERSION = 1
-CAPABILITIES = ["logs", "cancel"]
+CAPABILITIES = ["logs", "cancel", "write_tests"]
 DEFAULT_KIND = "gitea"
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 60              # seconds a client may take per socket read
@@ -85,10 +87,15 @@ REPO_PART_RE = re.compile(r"^(?!\.+$)[A-Za-z0-9_.-]{1,100}$")
 BRANCH_RE = re.compile(r"^(?!.*\.\.)(?!/)(?!-)(?!.*//)(?!.*@\{)[^\s~^:?*\[\\\x00-\x1f\x7f]{1,250}(?<![/.])$")
 CASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+# POST /repos/<o>/<r>/tests (capability write_tests)
+TEST_CASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+TEST_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.txt$")
+MAX_TEST_CONTENT = 256 * 1024     # bytes of UTF-8
 
 STATUS_FOR_CODE = {
     "bad_request": 400, "unauthorized": 401, "not_found": 404, "not_configured": 409,
     "forge_refused": 400, "forge_unreachable": 502, "internal": 500, "too_large": 413,
+    "forbidden": 403, "unknown_branch": 404, "unknown_case": 404, "case_exists": 409, "file_exists": 409,
 }
 
 
@@ -290,6 +297,54 @@ def check_branch(branch, what="branch"):
     return branch
 
 
+def _utf8_text(value, field, required=True, limit=None):
+    """A request string checked to be UTF-8-encodable, non-empty when required
+    and at most `limit` bytes."""
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str):
+        raise PluginError(f"{field} must be a string")
+    try:
+        size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise PluginError(f"{field} is not valid UTF-8") from None
+    if required and not value.strip():
+        raise PluginError(f"{field} must not be empty")
+    if limit is not None and size > limit:
+        raise PluginError(f"{field} is too large (max {limit} bytes)", "too_large")
+    return value
+
+
+def check_write_tests(data, now=None):
+    """The checked POST /repos/<o>/<r>/tests request, plus the branch to push
+    (`branch`). Never trusts the viewer: names, sizes and types are all checked
+    here before the code host is contacted."""
+    if not isinstance(data, dict):
+        raise PluginError("expected a JSON object")
+    base = check_branch(data.get("base"), "base branch")
+    case = data.get("case")
+    if not isinstance(case, str) or not TEST_CASE_RE.match(case):
+        raise PluginError("case must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    file = data.get("file")
+    if not isinstance(file, str) or not TEST_FILE_RE.match(file):
+        raise PluginError("file must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\\.txt$")
+    if file.lower() == "instruction.txt":
+        raise PluginError("file must not be INSTRUCTION.txt")
+    new_case = data.get("new_case", False)
+    if not isinstance(new_case, bool):
+        raise PluginError("new_case must be true or false")
+    content = _utf8_text(data.get("content"), "content", limit=MAX_TEST_CONTENT)
+    instruction = ""
+    if new_case:
+        instruction = _utf8_text(data.get("instruction"), "instruction", limit=MAX_TEST_CONTENT)
+    title = _utf8_text(data.get("title"), "title", required=False, limit=1024).strip()
+    title = " ".join(title.split()) or f"Add recorded test {case}/{file}"
+    body = _utf8_text(data.get("body"), "body", required=False, limit=65536)
+    return {"base": base, "case": case, "new_case": new_case, "file": file, "content": content,
+            "instruction": instruction, "title": title, "body": body,
+            "branch": sources.record_branch(case, file, now)}
+
+
 class Plugin:
     def __init__(self, directory=None, pairing_token=None, platforms=None):
         directory = Path(directory) if directory else state_dir()
@@ -437,6 +492,15 @@ class Plugin:
         ref = self.runner.submit(repo, branch, platforms, sorted(set(cases)), request_id, src.KIND)
         log(f"build {ref} queued: {repo} {branch} {','.join(platforms)} ({request_id})")
         return {"build_ref": ref, "url": ""}
+
+    # POST /repos/<owner>/<repo>/tests
+    def write_tests(self, repo, data):
+        req = check_write_tests(data)
+        cfg = self.configured()
+        src = self.source(cfg)
+        result = source_call(src.write_tests, cfg, repo, req)
+        log(f"recorded test {req['case']}/{req['file']} pushed to {repo} {req['branch']}: {result.get('pr_url')}")
+        return result
 
     def build_status(self, ref):
         body = self.runner.body(ref)
@@ -605,6 +669,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(200, data, headers)
         elif len(parts) == 3 and parts[0] == "builds" and parts[2] == "cancel" and method == "POST":
             return self.send_json(200, p.cancel_build(parts[1]))
+        elif len(parts) == 4 and parts[0] == "repos" and parts[3] == "tests" and method == "POST":
+            repo = check_repo_name(parts[1], parts[2])
+            return self.send_json(200, p.write_tests(repo, self.read_body()))
         elif len(parts) in (3, 4) and parts[0] == "repos" and method == "GET":
             repo = check_repo_name(parts[1], parts[2])
             sub = parts[3] if len(parts) == 4 else None

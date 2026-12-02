@@ -1,6 +1,8 @@
-"""Gitea, read-only (build-local source): token check, repo + default branch, branch exists,
-branches with paging, cases and build scripts from the git tree. No Actions,
-no write access needed.
+"""Gitea build-local source: token check, repo + default branch, branch exists,
+branches with paging, cases and build scripts from the git tree. No Actions.
+All read-only except write_tests (POST /repos/<o>/<r>/tests), which pushes one
+commit on a new branch (POST .../contents, Gitea 1.20+) and opens a pull
+request.
 
 Gitea API: <url>/api/v1, header `Authorization: token <token>`.
 git fetch: `<url>/<owner>/<repo>.git` with the same header, scoped to the
@@ -9,13 +11,15 @@ Standard library only.
 """
 from __future__ import annotations
 
+import base64
 import json
 import urllib.error
 import urllib.parse
 import urllib.request
 
-from sources import (PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree, decode_base64_content,
-                     instruction_blobs, override_url, recipes_from_tree, require_http)
+from sources import (PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree, check_test_paths,
+                     decode_base64_content, forbidden, instruction_blobs, override_url, recipes_from_tree,
+                     require_http, test_files)
 
 KIND = "gitea"
 LABEL = "Gitea"
@@ -33,8 +37,10 @@ CLONE_URL_OVERRIDE = None
 
 # ─── HTTP ───
 
-def api(url, token, method, path, params=None, timeout=20):
+def api(url, token, method, path, params=None, timeout=20, body=None):
     """Call the Gitea API. Returns (status, parsed JSON or None).
+
+    body: sent as JSON when not None.
 
     Raises SourceError(forge_unreachable) when Gitea can't be reached. Never
     puts the token in a message.
@@ -43,7 +49,11 @@ def api(url, token, method, path, params=None, timeout=20):
     if params:
         full += "?" + urllib.parse.urlencode(params)
     headers = {"Accept": "application/json", "Authorization": f"token {token}"}
-    req = urllib.request.Request(require_http(full), headers=headers, method=method)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(require_http(full), data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - require_http: http(s) only
             status, raw = resp.status, resp.read()
@@ -225,3 +235,60 @@ def list_cases(cfg, repo, ref, devices=True):
         if found is not None and set(found) == set(cases):
             out["devices"] = found
     return out
+
+
+# ─── POST /repos/<o>/<r>/tests (capability write_tests) ───
+
+def _path_state(cfg, repo, path, ref):
+    """"file", "dir" or None (missing) for a path on ref (contents API)."""
+    quoted = "/".join(_ref(p) for p in path.split("/"))
+    status, payload = _get(cfg, f"{_repo_path(repo)}/contents/{quoted}", {"ref": ref})
+    if status == 404:
+        return None
+    if status != 200:
+        raise refused(f"Checking {path} failed", status, payload)
+    if isinstance(payload, list):
+        return "dir"
+    return "file" if isinstance(payload, dict) and payload.get("type") == "file" else "dir"
+
+
+def _write(cfg, what, path, body):
+    """A write call: the answer on success; 401/403/404 -> forbidden (the repo
+    is readable, so a refused write means the token lacks write rights)."""
+    status, payload = api(cfg["forge_url"], cfg["token"], "POST", path, body=body)
+    if status in (200, 201) and isinstance(payload, dict):
+        return payload
+    if status in (401, 403, 404):
+        raise forbidden(LABEL, what, status, _message(status, payload))
+    raise refused(what, status, payload)
+
+
+def write_tests(cfg, repo, req):
+    """Push the recorded test (and a new case's INSTRUCTION.txt) as ONE commit
+    on a new branch from req["base"] and open a pull request into base.
+
+    Unknown base -> unknown_branch; missing case -> unknown_case; existing
+    case/file -> case_exists/file_exists; refused write -> forbidden."""
+    base, branch = req["base"], req["branch"]
+    status, payload = _get(cfg, f"{_repo_path(repo)}/branches/{_ref(base)}")
+    if status == 404:
+        raise SourceError(f"Branch {base} not found in {repo}", "unknown_branch", 404, 404)
+    if status != 200:
+        raise refused(f"Reading branch {base} failed", status, payload)
+    check_test_paths(req, lambda path: _path_state(cfg, repo, path, base))
+    files = [{"operation": "create", "path": path,
+              "content": base64.b64encode(text.encode("utf-8")).decode()}
+             for path, text in test_files(req).items()]
+    _write(cfg, f"Creating branch {branch} failed", f"{_repo_path(repo)}/contents",
+           {"branch": base, "new_branch": branch, "message": req["title"], "files": files})
+    try:
+        pr = _write(cfg, "Opening the pull request failed", f"{_repo_path(repo)}/pulls",
+                    {"title": req["title"], "head": branch, "base": base, "body": req["body"]})
+    except SourceError:
+        # Best effort: don't leave a branch without a pull request behind.
+        try:
+            api(cfg["forge_url"], cfg["token"], "DELETE", f"{_repo_path(repo)}/branches/{_ref(branch)}")
+        except SourceError:
+            pass
+        raise
+    return {"ok": True, "branch": branch, "pr_url": pr.get("html_url") or "", "pr_number": pr.get("number")}

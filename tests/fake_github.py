@@ -1,4 +1,4 @@
-"""In-process fake of the read-only GitHub REST API endpoints build-local uses.
+"""In-process fake of the GitHub REST API endpoints build-local uses.
 
 Copied from the archived build-github tests (fake_github.py) without the
 Actions endpoints. Response shapes follow docs.github.com (REST API version
@@ -7,6 +7,11 @@ in. The fake serves under /api/v3 like GitHub Enterprise Server, so the plugin's
 GHES URL handling is exercised too. It records git's smart-HTTP discovery
 request (/<owner>/<repo>.git/info/refs) and answers it 404. No network access:
 it binds 127.0.0.1 on a free port.
+
+Writes (POST /repos/{o}/{r}/tests, capability write_tests): POST git/trees
+(inline `content` entries on a base_tree), git/commits, git/refs and pulls,
+DELETE git/refs/heads/<branch>. Only users in the repo's `writers` may write;
+others get 403 like a read-only fine-grained token.
 """
 import base64
 import hashlib
@@ -32,6 +37,10 @@ class FakeGitHub:
         self.lock = threading.Lock()
         self.blobs = {}         # blob sha -> file text (files given with content)
         self.fail_blobs = False  # answer GET .../git/blobs/<sha> with 500
+        self.fail_pulls = None   # HTTP status for POST .../pulls
+        self.trees = {}          # tree sha -> {path: text} (created by POST git/trees)
+        self.commits = {}        # commit sha -> {"tree", "parents", "message", "files"}
+        self.pulls = []          # POST .../pulls bodies (+ "number", "repo")
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
 
@@ -49,11 +58,12 @@ class FakeGitHub:
         self.server.shutdown()
         self.server.server_close()
 
-    def add_repo(self, repo, default="master", branches=None, truncated=False, users=None):
+    def add_repo(self, repo, default="master", branches=None, truncated=False, users=None, writers=None):
         """branches: {name: [file paths]} or {name: {file path: text}}."""
         branches = branches or {default: [*RECIPES, "README.md"]}
         self.repos[repo] = {"default_branch": default, "branches": branches,
-                            "truncated": truncated, "users": users or {"ci-bot", "reader"}}
+                            "truncated": truncated, "users": users or {"ci-bot", "reader"},
+                            "writers": {"ci-bot"} if writers is None else writers}
 
     def calls(self, method=None, contains=""):
         return [r for r in self.requests if (method is None or r[0] == method) and contains in r[1]]
@@ -110,6 +120,88 @@ class FakeGitHub:
                 self.end_headers()
                 if raw:
                     self.wfile.write(raw)
+
+            def do_POST(self):
+                self._write("POST")
+
+            def do_DELETE(self):
+                self._write("DELETE")
+
+            def _write(self, method):
+                parsed = urllib.parse.urlsplit(self.path)
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                fake.requests.append((method, parsed.path, {}, headers))
+                try:
+                    body = json.loads(raw.decode() or "null")
+                except ValueError:
+                    return self._send(400, {"message": "Problems parsing JSON"})
+                auth = self.headers.get("Authorization") or ""
+                user = fake.tokens.get(auth[len("Bearer "):] if auth.startswith("Bearer ") else "")
+                if not user:
+                    return self._send(401, {"message": "Bad credentials"})
+                parts = [urllib.parse.unquote(p) for p in parsed.path[len(PREFIX):].split("/") if p]
+                if len(parts) < 4 or parts[0] != "repos":
+                    return self._send(404, {"message": "Not Found"})
+                repo = f"{parts[1]}/{parts[2]}"
+                info = fake.repos.get(repo)
+                if info is None or user not in info["users"]:
+                    return self._send(404, {"message": "Not Found"})
+                if user not in info["writers"]:
+                    return self._send(403, {"message": "Resource not accessible by personal access token"})
+                with fake.lock:
+                    return self._write_route(method, repo, info, parts[3:], body)
+
+            def _write_route(self, method, repo, info, rest, body):
+                if method == "DELETE" and rest[:3] == ["git", "refs", "heads"]:
+                    info["branches"].pop("/".join(rest[3:]), None)
+                    return self._send(204)
+                if method != "POST":
+                    return self._send(404, {"message": "Not Found"})
+                if rest == ["git", "trees"]:
+                    base = None
+                    for name, files in info["branches"].items():
+                        if sha("tree:" + name) == body.get("base_tree"):
+                            base = files
+                    if base is None and body.get("base_tree") in fake.trees:
+                        base = fake.trees[body["base_tree"]]
+                    if base is None:
+                        return self._send(422, {"message": "base_tree is not a valid tree"})
+                    files = dict(base) if isinstance(base, dict) else {p: "" for p in base}
+                    for entry in body.get("tree") or []:
+                        files[entry["path"]] = entry["content"]
+                    tree = sha("newtree:" + json.dumps(sorted(files.items())))
+                    fake.trees[tree] = files
+                    return self._send(201, {"sha": tree, "tree": [], "truncated": False})
+                if rest == ["git", "commits"]:
+                    if body.get("tree") not in fake.trees:
+                        return self._send(422, {"message": "Tree SHA does not exist"})
+                    commit = sha(f"commit:{len(fake.commits)}:{body.get('message')}")
+                    fake.commits[commit] = {"tree": body["tree"], "parents": body.get("parents"),
+                                            "message": body.get("message"),
+                                            "files": fake.trees[body["tree"]]}
+                    return self._send(201, {"sha": commit, "message": body.get("message")})
+                if rest == ["git", "refs"]:
+                    ref = body.get("ref") or ""
+                    if not ref.startswith("refs/heads/") or body.get("sha") not in fake.commits:
+                        return self._send(422, {"message": "Invalid request"})
+                    name = ref[len("refs/heads/"):]
+                    if name in info["branches"]:
+                        return self._send(422, {"message": "Reference already exists"})
+                    info["branches"][name] = dict(fake.commits[body["sha"]]["files"])
+                    fake.commits[body["sha"]]["branch"] = name
+                    return self._send(201, {"ref": ref, "object": {"sha": body["sha"], "type": "commit"}})
+                if rest == ["pulls"]:
+                    if fake.fail_pulls:
+                        return self._send(fake.fail_pulls, {"message": "Validation Failed"})
+                    if body.get("head") not in info["branches"] or body.get("base") not in info["branches"]:
+                        return self._send(422, {"message": "Validation Failed"})
+                    number = len(fake.pulls) + 1
+                    fake.pulls.append({**body, "number": number, "repo": repo})
+                    return self._send(201, {"number": number, "state": "open",
+                                            "html_url": f"https://github.com/{repo}/pull/{number}"})
+                return self._send(404, {"message": "Not Found"})
 
             def do_GET(self):
                 parsed = urllib.parse.urlsplit(self.path)
