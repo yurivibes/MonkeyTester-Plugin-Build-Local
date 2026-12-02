@@ -1,4 +1,4 @@
-"""An in-process fake Gitea (read-only API subset build-local uses).
+"""An in-process fake Gitea (the API subset build-local uses).
 
 Covers the
 read-only calls: GET /user, repo, branches (paged), one branch, contents, git
@@ -6,6 +6,10 @@ trees (paged). Response shapes follow Gitea's API (docs.gitea.com/api, swagger
 v1.27). It also records git's smart-HTTP discovery request
 (/<owner>/<repo>.git/info/refs) so tests can see the credentials git sent, and
 answers it 404. No network access beyond 127.0.0.1.
+
+Writes (POST /repos/{o}/{r}/tests, capability write_tests): POST .../contents
+(ChangeFilesOptions with new_branch), POST .../pulls, DELETE
+.../branches/<name>. The READ_ONLY token gets 403 on every write.
 """
 import base64
 import hashlib
@@ -31,6 +35,9 @@ class State:
         self.fail_user = None           # HTTP status for GET /user
         self.fail_blobs = False         # answer GET .../git/blobs/<sha> with 500
         self.blobs = {}                 # blob sha -> file text (files given with content)
+        self.commits = []               # POST .../contents bodies that created a branch
+        self.pulls = []                 # POST .../pulls bodies (+ "number", "repo")
+        self.fail_pulls = None          # HTTP status for POST .../pulls
         branches = [f"feat/b{i:02d}" for i in range(60)] + ["master", "develop"]
         self.add_repo(REPO, {b: list(DEFAULT_FILES) for b in branches})
 
@@ -143,6 +150,63 @@ class FakeGitea(BaseHTTPRequestHandler):
             return self.reply(200, {"sha": "c5d8", "url": "http://gitea/tree", "tree": tree[start:end],
                                     "truncated": end < len(tree), "page": page, "total_count": len(tree)})
         return self.reply(404, {"message": "not found"})
+
+
+def _write(self, method):
+    st = self.state
+    parsed = urllib.parse.urlparse(self.path)
+    length = int(self.headers.get("Content-Length") or 0)
+    raw = self.rfile.read(length) if length else b""
+    st.calls.append((method, parsed.path, {}))
+    try:
+        body = json.loads(raw.decode() or "null")
+    except ValueError:
+        return self.reply(400, {"message": "bad json"})
+    if self.token() not in (GOOD, READ_ONLY):
+        return self.reply(401, {"message": "token is required"})
+    if not parsed.path.startswith("/api/v1/repos/"):
+        return self.reply(404, {"message": "no route"})
+    parts = [urllib.parse.unquote(p) for p in parsed.path[len("/api/v1/repos/"):].split("/")]
+    repo, rest = "/".join(parts[:2]), parts[2:]
+    info = st.repos.get(repo)
+    if info is None:
+        return self.reply(404, {"message": "not found"})
+    if self.token() == READ_ONLY:
+        return self.reply(403, {"message": "user should have a permission to write to a branch"})
+    branches = info["branches"]
+    if method == "DELETE" and rest and rest[0] == "branches":
+        branches.pop("/".join(rest[1:]), None)
+        return self.reply(204)
+    if method == "POST" and rest == ["contents"]:
+        base, new = body.get("branch"), body.get("new_branch")
+        if base not in branches:
+            return self.reply(404, {"message": "branch does not exist"})
+        if new in branches:
+            return self.reply(409, {"message": "branch already exists"})
+        files = dict(branches[base]) if isinstance(branches[base], dict) else {p: "" for p in branches[base]}
+        for f in body.get("files") or []:
+            if f.get("operation") != "create":
+                return self.reply(422, {"message": "unsupported operation"})
+            if f["path"] in files:
+                return self.reply(422, {"message": f"repository file already exists [path: {f['path']}]"})
+            files[f["path"]] = base64.b64decode(f["content"]).decode("utf-8")
+        branches[new] = files
+        st.commits.append(body)
+        return self.reply(201, {"files": [], "commit": {"sha": "c" * 40, "message": body.get("message")}})
+    if method == "POST" and rest == ["pulls"]:
+        if st.fail_pulls:
+            return self.reply(st.fail_pulls, {"message": "pull request refused"})
+        if body.get("head") not in branches or body.get("base") not in branches:
+            return self.reply(404, {"message": "branch not found"})
+        number = len(st.pulls) + 1
+        st.pulls.append({**body, "number": number, "repo": repo})
+        return self.reply(201, {"number": number, "state": "open",
+                                "html_url": f"http://gitea.example/{repo}/pulls/{number}"})
+    return self.reply(404, {"message": "not found"})
+
+
+FakeGitea.do_POST = lambda self: _write(self, "POST")
+FakeGitea.do_DELETE = lambda self: _write(self, "DELETE")
 
 
 def start():

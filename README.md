@@ -8,6 +8,9 @@ cases and to build a branch; the plugin fetches the code from Gitea or GitHub wi
 a read-only token, runs the app repo's `.monkeytester/build-<platform>.sh` scripts
 here (Android and iOS on a Mac, Android only on Linux) and uploads the built apps
 to the viewer with the viewer's `submit.py`, so the run attaches to the build.
+It can also open a pull request that adds a test recorded on the viewer's Devices
+page (`POST /repos/<owner>/<repo>/tests`, optional capability `write_tests`; that
+one route needs a token that can write, see below).
 
 The code-host URL and token live only in this plugin; the viewer never sees the
 token. A build that fails is not an HTTP error: `GET /builds/<ref>` is `200` with
@@ -95,6 +98,12 @@ to any repo's `.git/config`, and passed to git only per command via environment.
        Settings → Applications → Access tokens,
      - GitHub: a fine-grained token with Contents: read + Metadata: read, or a
        classic token with the `repo` scope for private repos,
+
+     To let the viewer's **Record test** open pull requests
+     (`POST /repos/<owner>/<repo>/tests`), the token must also write: Gitea
+     `write:repository`; GitHub fine-grained Contents: read and write + Pull
+     requests: read and write (a classic `repo` token already can). With a
+     read-only token builds work as before and that route answers 403 `forbidden`.
    - the **viewer URL** (prefilled with the address the browser is using) — the
      plugin uploads to it.
    The plugin checks the token against the code host (who it belongs to) before
@@ -135,6 +144,7 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
 | `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch) |
 | `GET /repos/<owner>/<repo>/branches` | the repo's branches |
 | `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, and each case's `DEVICE` lines (`devices`, see below) |
+| `POST /repos/<owner>/<repo>/tests` | capability `write_tests`: open a pull request adding a recorded test file (see below) |
 | `POST /builds` | queue a build; `GET /builds/<ref>` its status |
 | `GET /builds/<ref>/log?offset=` | the build log from `offset` |
 | `POST /builds/<ref>/cancel` | stop a queued or running build |
@@ -173,6 +183,64 @@ needed. If any file can't be read, `devices` is left out of the answer, which
 the contract reads as "unknown" (the cases list still comes back).
 `POST /builds` does not read these files.
 
+### Recorded tests: `POST /repos/<owner>/<repo>/tests`
+
+Optional capability `write_tests` (listed in `/health` `capabilities`; the
+contract stays version 1). The viewer's Devices page **Record test** calls it to
+add a recorded steps file to a case. Same pairing token as every other route.
+
+```json
+{"base": "master",
+ "case": "onboarding",
+ "new_case": false,
+ "file": "login_recorded.txt",
+ "content": "AI: CLICK Login button\nWAIT: 2.5\nAI: INPUT Email field \"a@b.c\"\n",
+ "instruction": "MODE: everytime\n",
+ "title": "Add recorded test onboarding/login_recorded.txt",
+ "body": "Recorded on the MonkeyTester Devices page (device <name>, AI plugin <NAME>)."}
+```
+
+The plugin checks everything itself before contacting the code host:
+
+- `case` matches `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`; `file` matches
+  `^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.txt$` and is not `INSTRUCTION.txt`. The file
+  is written to `mt-tests/<case>/<file>`.
+- `content` is a non-empty UTF-8 string of at most 256 KiB (413 `too_large`
+  above). `title` is the commit message and pull request title (default
+  `Add recorded test <case>/<file>`); `body` is the pull request text.
+- `new_case: false`: `mt-tests/<case>/INSTRUCTION.txt` must exist on `base`.
+  `new_case: true`: `mt-tests/<case>` must not exist, and `instruction`
+  (required, non-empty) is written as `mt-tests/<case>/INSTRUCTION.txt` in the
+  same commit.
+
+It then creates the branch `mt-record/<case>-<file stem>-<yyyymmddHHMMSS>` (UTC)
+from `base` with ONE commit holding the file(s) and opens a pull request into
+`base`:
+
+```json
+{"ok": true, "branch": "mt-record/onboarding-login_recorded-20261202153000",
+ "pr_url": "https://github.com/o/r/pull/12", "pr_number": 12}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `bad_request` | a bad name, type or empty field |
+| 401 | `unauthorized` | missing or wrong pairing token |
+| 403 | `forbidden` | the code host token can't write (the code host's message is in `error`) |
+| 404 | `unknown_branch` | `base` doesn't exist |
+| 404 | `unknown_case` | `new_case: false` and the case has no `INSTRUCTION.txt` on `base` |
+| 409 | `case_exists` | `new_case: true` and `mt-tests/<case>` exists on `base` |
+| 409 | `file_exists` | `mt-tests/<case>/<file>` exists on `base` (never overwritten) |
+| 409 | `not_configured` | no code host token saved |
+| 413 | `too_large` | `content` over 256 KiB |
+
+Errors use the usual `{"error": ..., "code": ...}` body (plus `forge_status`
+when the code host answered). On GitHub the commit is made with the git data API
+(tree with `base_tree`, commit, ref) and `POST /repos/{o}/{r}/pulls`; on Gitea
+with one `POST /repos/{o}/{r}/contents` call carrying `new_branch` (Gitea 1.20 or
+later) and `POST /repos/{o}/{r}/pulls`. If opening the pull request fails, the
+new branch is deleted again. No local clone is used.
+
 `/docs` reads `README.md` next to `build_plugin.py` at request time. The
 launchd/systemd units run from the checkout and the Nix flake copies every
 git-tracked file, so README.md is present in all three; an install without it
@@ -189,7 +257,9 @@ secret or configuration.
 The plugin **runs the scripts of the branch it builds** — run it as a dedicated,
 never-root user, and only add trusted repos as projects: a repo's build script
 runs with that user's environment, keychain and SDKs. The forge token is read-only
-and stays out of every log and git config. Builds are one-at-a-time; use
+unless you want `POST /repos/<owner>/<repo>/tests` (it then needs write access, and
+can only add files on a new `mt-record/...` branch plus a pull request; the plugin
+never pushes to an existing branch) and stays out of every log and git config. Builds are one-at-a-time; use
 `POST /builds/<ref>/cancel` to stop a queued or running build (the script's whole
 process group is terminated), and `GET /builds/<ref>/log` to watch what it is
 doing.

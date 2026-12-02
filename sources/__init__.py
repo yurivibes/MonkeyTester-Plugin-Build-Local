@@ -1,7 +1,9 @@
-"""Read-only code host access for build-local (BUILD_PLUGIN_API.md).
+"""Code host access for build-local (BUILD_PLUGIN_API.md).
 
 One module per code host kind (`gitea`, `github`). Every module offers the
-same functions, all READ-ONLY (the token only needs to read the repo):
+same functions. All but write_tests are READ-ONLY (a read-only token is enough
+to list and build); write_tests needs a token that can push a branch and open
+a pull request:
 
   KIND, LABEL, DEFAULT_URL
   normalize_url(url)                  -> the stored forge_url (raises SourceError)
@@ -16,6 +18,10 @@ same functions, all READ-ONLY (the token only needs to read the repo):
   git_auth_config(cfg, repo)          -> [(git config key, value)] carrying the token,
                                          passed per command via GIT_CONFIG_* env,
                                          never written to .git/config or the URL
+  write_tests(cfg, repo, req)         -> contract POST /repos/<o>/<r>/tests body
+                                         ({ok, branch, pr_url, pr_number}); `req`
+                                         is the request already checked by
+                                         build_plugin.check_write_tests
   CLONE_URL_OVERRIDE                  -> tests only: "file:///.../{owner}/{name}.git"
 
 `cfg` is the plugin's config dict ({"forge_url", "token", ...}).
@@ -27,6 +33,7 @@ import base64
 import binascii
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 PLATFORMS = ("android", "ios")
@@ -190,6 +197,50 @@ def override_url(template, repo):
     """Tests only: CLONE_URL_OVERRIDE formatted for owner/name."""
     owner, name = repo.split("/", 1)
     return template.format(owner=owner, name=name, repo=repo)
+
+
+# ─── POST /repos/<o>/<r>/tests (capability write_tests) ───
+
+def record_branch(case, file, now=None):
+    """The branch a recorded test is pushed to:
+    mt-record/<case>-<file stem>-<yyyymmddHHMMSS> (UTC). Runs of dots in the
+    stem are collapsed to one so the name is always a valid git ref."""
+    stem = file[:-len(".txt")] if file.endswith(".txt") else file
+    stem = re.sub(r"\.{2,}", ".", stem)
+    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
+    return f"mt-record/{case}-{stem}-{stamp}"
+
+
+def test_files(req):
+    """{repo path: text} a write_tests request commits: the test file, plus
+    INSTRUCTION.txt for a new case."""
+    folder = f"{CASES_DIR}/{req['case']}"
+    files = {f"{folder}/{req['file']}": req["content"]}
+    if req["new_case"]:
+        files[f"{folder}/INSTRUCTION.txt"] = req["instruction"]
+    return files
+
+
+def check_test_paths(req, state):
+    """The write_tests preconditions on `base`, shared by every source.
+
+    state(path) -> "file", "dir" or None (missing); raises SourceError when the
+    code host can't answer."""
+    folder = f"{CASES_DIR}/{req['case']}"
+    if req["new_case"]:
+        if state(folder) is not None:
+            raise SourceError(f"case {req['case']} already exists on {req['base']}", "case_exists", 409)
+    elif state(f"{folder}/INSTRUCTION.txt") != "file":
+        raise SourceError(f"no case {req['case']} on {req['base']} ({folder}/INSTRUCTION.txt missing)",
+                          "unknown_case", 404)
+    if not req["new_case"] and state(f"{folder}/{req['file']}") is not None:
+        raise SourceError(f"{folder}/{req['file']} already exists on {req['base']}", "file_exists", 409)
+
+
+def forbidden(label, what, status, message):
+    """SourceError for a write the code host refused for lack of permission."""
+    return SourceError(f"{what}: the {label} token can't write to this repo ({message})",
+                       "forbidden", 403, status)
 
 
 def get(kind):
