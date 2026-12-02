@@ -4,7 +4,11 @@
 `build-local`, a MonkeyTester build plugin: it implements `BUILD_PLUGIN_API.md` (contract
 `monkeytester-build-plugin`, kept in the MonkeyTester repo) and builds an app repo's branch on
 its own host (Android and iOS on a Mac, Android only on Linux), then uploads the result to the
-viewer. See README.md (setup, configuration, API) and SECURITY.md (threat model).
+viewer. It also implements the optional capability `write_tests`
+(`POST /repos/<owner>/<repo>/tests`): it opens a pull request adding a test recorded on the
+viewer's Devices page, through the code host API only (no local clone), for both Gitea and
+GitHub. Everything else only reads the repo. See README.md (setup, configuration, API) and
+SECURITY.md (threat model).
 
 ## Setup (do this first)
 README.md → **Install** is the single source for dependencies. The code is Python 3.10+,
@@ -15,6 +19,7 @@ runs the tests.
 `nix run .#tests`, or `python3 -m unittest discover -s tests -v`. They use a fake Gitea, a fake
 GitHub and a fake viewer in-process, so no real forge or viewer is contacted. Gitea and GitHub
 here are product features (the code hosts the plugin builds from), not where this repo is hosted.
+The fakes also accept the writes `POST /repos/<o>/<r>/tests` makes (tests/test_write_tests.py).
 
 ## Hosting and review workflow
 This repo isn't tied to one code host: it can live on GitHub, Gitea/Forgejo, GitLab, Bitbucket or a
