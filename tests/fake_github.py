@@ -37,7 +37,6 @@ class FakeGitHub:
         self.lock = threading.Lock()
         self.blobs = {}         # blob sha -> file text (files given with content)
         self.fail_blobs = False  # answer GET .../git/blobs/<sha> with 500
-        self.fail_blob_texts = set()  # ... or only for blobs holding one of these texts
         self.fail_pulls = None   # HTTP status for POST .../pulls
         self.trees = {}          # tree sha -> {path: text} (created by POST git/trees)
         self.commits = {}        # commit sha -> {"tree", "parents", "message", "files"}
@@ -262,7 +261,7 @@ class FakeGitHub:
                         return self._send(200, {"sha": rest[2], "tree": entries[:2], "truncated": True})
                     return self._send(200, {"sha": rest[2], "tree": entries, "truncated": False})
                 if len(rest) == 3 and rest[:2] == ["git", "blobs"]:
-                    if fake.fail_blobs or fake.blobs.get(rest[2]) in fake.fail_blob_texts:
+                    if fake.fail_blobs:
                         return self._send(500, {"message": "Server Error"})
                     if rest[2] not in fake.blobs:
                         return self._send(404, {"message": "Not Found"})
