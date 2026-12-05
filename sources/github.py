@@ -23,8 +23,8 @@ import urllib.parse
 import urllib.request
 
 from sources import (CASE_RE, CASES_DIR, PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree,
-                     SETUP_PATH, check_test_paths, decode_base64_content, forbidden, instruction_blobs,
-                     override_url, recipes_from_tree, require_http, setup_blob, setup_devices, test_files)
+                     check_test_paths, decode_base64_content, forbidden, instruction_blobs, override_url,
+                     recipes_from_tree, require_http, test_files)
 
 KIND = "github"
 LABEL = "GitHub"
@@ -239,13 +239,11 @@ def _cases_from_contents(cfg, repo, sha):
     """Fallback when the recursive tree is truncated: list mt-tests/ and check
     each folder for INSTRUCTION.txt through the contents API.
 
-    Returns (cases, {case: (blob sha, file bytes or None)}, setup): the
-    contents API answer already carries the file, so `devices` costs no extra
-    request here. setup is None without mt-tests/SETUP.txt, else
-    (blob sha, file bytes or None)."""
+    Returns (cases, {case: (blob sha, file bytes or None)}): the contents API
+    answer already carries the file, so `devices` costs no extra request here."""
     status, payload = _call(cfg, "GET", f"/repos/{repo}/contents/{CASES_DIR}", params={"ref": sha})
     if status == 404:
-        return [], {}, None
+        return [], {}
     if status != 200 or not isinstance(payload, list):
         raise _refused(f"Listing {CASES_DIR}/ failed", status, payload)
     dirs = sorted(e["name"] for e in payload
@@ -257,16 +255,7 @@ def _cases_from_contents(cfg, repo, sha):
         if status == 200 and isinstance(entry, dict) and entry.get("type") == "file":
             cases.append(name)
             files[name] = (entry.get("sha") or "", decode_base64_content(entry))
-    setup = None
-    listed = next((e for e in payload if isinstance(e, dict) and e.get("name") == "SETUP.txt"
-                   and e.get("type") == "file"), None)
-    if listed is not None:
-        status, entry = _call(cfg, "GET", f"/repos/{repo}/contents/{SETUP_PATH}", params={"ref": sha})
-        if status == 200 and isinstance(entry, dict) and entry.get("type") == "file":
-            setup = (entry.get("sha") or "", decode_base64_content(entry))
-        else:
-            setup = (listed.get("sha") or "", None)   # read through the blob API instead
-    return cases, files, setup
+    return cases, files
 
 
 def _read_blob(cfg, repo, blob_sha):
@@ -278,13 +267,11 @@ def _read_blob(cfg, repo, blob_sha):
 
 
 def list_cases(cfg, repo, ref, devices=True):
-    """{repo, ref, cases, recipes[, devices, setup_devices]} for one branch.
-    Unknown branch -> not_found.
+    """{repo, ref, cases, recipes[, devices]} for one branch. Unknown branch -> not_found.
 
     devices: {case: [raw DEVICE values]} from each case's INSTRUCTION.txt
     header, read in parallel as blobs named by the tree (cached by blob sha).
-    setup_devices: [raw DEVICE values] of mt-tests/SETUP.txt ([] without one).
-    Both left out when devices=False or when a file couldn't be read."""
+    Left out when devices=False or when a file couldn't be read."""
     sha, tree_sha = _branch_commit(cfg, repo, ref)
     status, payload = _call(cfg, "GET", f"/repos/{repo}/git/trees/{_q(tree_sha or sha)}",
                             params={"recursive": "1"})
@@ -292,27 +279,22 @@ def list_cases(cfg, repo, ref, devices=True):
         raise _refused(f"Reading the tree of {ref} failed", status, payload)
     entries = payload.get("tree") or []
     if payload.get("truncated"):
-        cases, files, setup = _cases_from_contents(cfg, repo, sha or ref)
+        cases, files = _cases_from_contents(cfg, repo, sha or ref)
         recipes = {p: has_file(cfg, repo, RECIPES[p], sha or ref) for p in PLATFORMS}
         blobs = {case: blob for case, (blob, _) in files.items()}
-        inline = {blob: raw for blob, raw in [*files.values(), setup or ("", None)] if blob and raw is not None}
-        setup_sha = None if setup is None else setup[0]
+        inline = {blob: raw for blob, raw in files.values() if blob and raw is not None}
     else:
         cases = cases_from_tree(entries)
         recipes = recipes_from_tree(entries)
         blobs, inline = instruction_blobs(entries), {}
-        setup_sha = setup_blob(entries)
     out = {"repo": repo, "ref": ref, "cases": cases, "recipes": recipes}
     if devices:
-        def fetch(blob):
-            return inline[blob] if blob in inline else _read_blob(cfg, repo, blob)
         found = None
         if all(blobs.get(case) for case in cases):
-            found = case_devices({case: blobs[case] for case in cases}, fetch)
-        setup = None if found is None else setup_devices(setup_sha, fetch)
-        if setup is not None:
+            found = case_devices({case: blobs[case] for case in cases},
+                                 lambda blob: inline[blob] if blob in inline else _read_blob(cfg, repo, blob))
+        if found is not None:
             out["devices"] = found
-            out["setup_devices"] = setup
     return out
 
 

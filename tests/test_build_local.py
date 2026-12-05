@@ -653,17 +653,6 @@ DEVICES_WANTED = {
 }
 
 
-SETUP_TEXT = ("# run order and run-wide defaults\n"
-              "login\n"
-              "MODE: once\n"
-              "DEVICE: android, physical\n"
-              "onboarding\n"
-              "  device :  ios, virtual = iPhone 16  \n"
-              "FOO: bar\n"
-              "plain\n")
-SETUP_DEVICES_WANTED = ["android, physical", "ios, virtual = iPhone 16"]
-
-
 class DeviceLinesUnitTests(unittest.TestCase):
     def test_values_in_file_order_trimmed_and_raw(self):
         text = "DEVICE: iOS, Virtual = iPhone 16 Pro, iPhone SE\n  Device :  android, physical  \nsteps"
@@ -707,45 +696,6 @@ class DeviceLinesUnitTests(unittest.TestCase):
                                                lambda sha: b"DEVICE: x" if sha == "s1" else None))
 
 
-class SetupDeviceLinesUnitTests(unittest.TestCase):
-    def test_device_lines_anywhere_among_case_names_and_keys(self):
-        self.assertEqual(sources.setup_device_lines(SETUP_TEXT), SETUP_DEVICES_WANTED)
-
-    def test_ignores_other_lines_and_keeps_file_order(self):
-        text = "login\nDEVICE ios\n# DEVICE: commented\nNOTE: DEVICE: x\nDevice: b\r\nonboarding\r\nDEVICE:\nDEVICE: a\n"
-        self.assertEqual(sources.setup_device_lines(text), ["b", "", "a"])
-        self.assertEqual(sources.setup_device_lines("login\nonboarding\n"), [])
-        self.assertEqual(sources.setup_device_lines(""), [])
-
-    def test_no_setup_file_is_empty_without_a_read(self):
-        self.assertEqual(sources.setup_devices(None, lambda sha: self.fail("no read expected")), [])
-
-    def test_unreadable_setup_is_none(self):
-        sources._device_cache.clear()
-        self.assertIsNone(sources.setup_devices("s1", lambda sha: None))
-        self.assertIsNone(sources.setup_devices("", lambda sha: b"DEVICE: x"))
-
-        def boom(sha):
-            raise sources.SourceError("boom")
-        self.assertIsNone(sources.setup_devices("s1", boom))
-
-    def test_cached_by_sha_apart_from_instruction_parse(self):
-        sources._device_cache.clear()
-        self.addCleanup(sources._device_cache.clear)
-        fetched = []
-
-        def fetch(sha):
-            fetched.append(sha)
-            return b"login\nDEVICE: ios, physical\n"
-
-        self.assertEqual(sources.setup_devices("s1", fetch), ["ios, physical"])
-        self.assertEqual(sources.setup_devices("s1", fetch), ["ios, physical"])
-        self.assertEqual(fetched, ["s1"])
-        # the same blob read as an INSTRUCTION.txt has no header DEVICE line
-        self.assertEqual(sources.case_devices({"c": "s1"}, fetch), {"c": []})
-        self.assertEqual(sources.setup_devices("s1", fetch), ["ios, physical"])
-
-
 class CaseDevicesApiTests(PluginCase):
     """devices on the cases route, for both code hosts."""
 
@@ -766,7 +716,6 @@ class CaseDevicesApiTests(PluginCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
         self.assertEqual(body["devices"], DEVICES_WANTED)
-        self.assertEqual(body["setup_devices"], [], "no mt-tests/SETUP.txt")
         # login and twin have the same content (one blob): 3 reads, not 4.
         self.assertEqual(len(self.gitea_blob_calls()), 3)
         status, again = self.call("GET", f"/repos/{REPO}/cases?ref=master")
@@ -780,13 +729,12 @@ class CaseDevicesApiTests(PluginCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
         self.assertNotIn("devices", body)
-        self.assertNotIn("setup_devices", body)
 
     def test_branch_without_cases_has_empty_devices(self):
         self.configure()
         self.gs.add_repo(REPO, {"master": {"README.md": "x", ANDROID_RECIPE: ANDROID_OK}})
         status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
-        self.assertEqual((body["cases"], body["devices"], body["setup_devices"]), ([], {}, []))
+        self.assertEqual((body["cases"], body["devices"]), ([], {}))
 
     def test_build_request_does_not_read_instruction_files(self):
         self.configure()
@@ -800,7 +748,6 @@ class CaseDevicesApiTests(PluginCase):
         status, body = self.call("GET", f"/repos/{REPO}/cases?ref=master")
         self.assertEqual(status, 200, body)
         self.assertEqual(body["devices"], DEVICES_WANTED)
-        self.assertEqual(body["setup_devices"], [], "no mt-tests/SETUP.txt")
         self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 3)
         self.call("GET", f"/repos/{REPO}/cases?ref=master")
         self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 3)
@@ -822,80 +769,6 @@ class CaseDevicesApiTests(PluginCase):
         self.assertEqual(body["devices"], DEVICES_WANTED)
         self.assertEqual(self.gh.calls("GET", "/git/blobs/"), [], "the contents answers already hold the files")
 
-
-    # ── setup_devices (DEVICE lines of mt-tests/SETUP.txt) ──
-
-    def add_setup_repo(self, name="ci-bot/Setup-App", truncated=False):
-        files = dict(DEVICE_CASE_FILES, **{"mt-tests/SETUP.txt": SETUP_TEXT})
-        self.gs.add_repo(name, {"master": dict(files)})
-        self.gh.add_repo(name, default="master", branches={"master": dict(files)}, truncated=truncated)
-        return name
-
-    def test_gitea_setup_devices_and_case_devices_stay_unmerged(self):
-        self.configure()
-        repo = self.add_setup_repo()
-        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
-        self.assertEqual(body["setup_devices"], SETUP_DEVICES_WANTED)
-        self.assertEqual(body["devices"], DEVICES_WANTED, "plain stays [] (no merge)")
-        reads = len(self.gitea_blob_calls())
-        self.assertEqual(reads, 4, "3 INSTRUCTION blobs + SETUP.txt")
-        self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(len(self.gitea_blob_calls()), reads, "SETUP.txt served from the blob cache")
-
-    def test_gitea_unreadable_setup_leaves_both_out(self):
-        self.configure()
-        repo = self.add_setup_repo()
-        self.gs.fail_blob_texts = {SETUP_TEXT}
-        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
-        self.assertNotIn("devices", body)
-        self.assertNotIn("setup_devices", body)
-
-    def test_github_setup_devices_and_case_devices_stay_unmerged(self):
-        self.configure_gh()
-        repo = self.add_setup_repo()
-        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body["setup_devices"], SETUP_DEVICES_WANTED)
-        self.assertEqual(body["devices"], DEVICES_WANTED)
-        self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 4)
-        self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(len(self.gh.calls("GET", "/git/blobs/")), 4)
-
-    def test_github_unreadable_setup_leaves_both_out(self):
-        self.configure_gh()
-        repo = self.add_setup_repo()
-        self.gh.fail_blob_texts = {SETUP_TEXT}
-        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
-        self.assertNotIn("devices", body)
-        self.assertNotIn("setup_devices", body)
-
-    def test_github_truncated_tree_reads_setup_through_contents(self):
-        self.configure_gh()
-        repo = self.add_setup_repo("ci-bot/Trunc-Setup", truncated=True)
-        status, body = self.call("GET", f"/repos/{repo}/cases?ref=master")
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body["setup_devices"], SETUP_DEVICES_WANTED)
-        self.assertEqual(body["devices"], DEVICES_WANTED)
-        self.assertTrue(self.gh.calls("GET", "/contents/mt-tests/SETUP.txt"))
-        self.assertEqual(self.gh.calls("GET", "/git/blobs/"), [])
-
-    def test_devices_false_sends_neither_key(self):
-        repo = self.add_setup_repo()
-        for src, cfg in ((gitea_src, {"forge_url": gitea_src.normalize_url(self.gitea_url), "token": GOOD}),
-                         (github_src, {"forge_url": github_src.normalize_url(self.gh.url), "token": GH_TOKEN})):
-            with self.subTest(src.KIND):
-                body = src.list_cases(cfg, repo, "master", devices=False)
-                self.assertEqual(body["cases"], ["login", "onboarding", "plain", "twin"])
-                self.assertNotIn("devices", body)
-                self.assertNotIn("setup_devices", body)
-        self.assertEqual(self.gitea_blob_calls(), [])
-        self.assertEqual(self.gh.calls("GET", "/git/blobs/"), [])
 
 class FixtureCase(PluginCase):
     """PluginCase plus fixture git repos served as file:// clones (no git server)."""

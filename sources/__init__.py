@@ -13,8 +13,7 @@ a pull request:
   list_cases(cfg, repo, ref, devices=True)
                                       -> contract GET /repos/<o>/<r>/cases body;
                                          devices=False skips reading the cases'
-                                         INSTRUCTION.txt and mt-tests/SETUP.txt
-                                         (no `devices` / `setup_devices` keys)
+                                         INSTRUCTION.txt (no `devices` key)
   clone_url(cfg, repo)                -> the git URL to fetch from
   git_auth_config(cfg, repo)          -> [(git config key, value)] carrying the token,
                                          passed per command via GIT_CONFIG_* env,
@@ -40,7 +39,6 @@ from concurrent.futures import ThreadPoolExecutor
 PLATFORMS = ("android", "ios")
 RECIPES = {"android": ".monkeytester/build-android.sh", "ios": ".monkeytester/build-ios.sh"}
 CASES_DIR = "mt-tests"
-SETUP_PATH = f"{CASES_DIR}/SETUP.txt"
 
 
 class SourceError(Exception):
@@ -104,19 +102,6 @@ def device_lines(content):
     return values
 
 
-def setup_device_lines(content):
-    """The raw values after `DEVICE:` in mt-tests/SETUP.txt, in file order,
-    whitespace-trimmed. Unlike INSTRUCTION.txt there is no header: a `DEVICE:`
-    line counts anywhere in the file (key case-insensitive, text before the
-    first `:`); every other line (case names, other keys, comments) is ignored."""
-    values = []
-    for line in content.split("\n"):
-        key, sep, value = line.strip().partition(":")
-        if sep and key.strip().lower() == "device":
-            values.append(value.strip())
-    return values
-
-
 def decode_text(raw):
     """File bytes -> text the way the runner reads them (UTF-8; bad bytes replaced)."""
     return raw.decode("utf-8", "replace")
@@ -133,14 +118,6 @@ def instruction_blobs(entries):
                 and entry.get("type") == "blob" and CASE_RE.match(parts[1]) and entry.get("sha"):
             blobs[parts[1]] = entry["sha"]
     return blobs
-
-
-def setup_blob(entries):
-    """The blob sha of mt-tests/SETUP.txt in a git tree listing, or None."""
-    for entry in entries or []:
-        if isinstance(entry, dict) and entry.get("path") == SETUP_PATH and entry.get("type") == "blob":
-            return entry.get("sha") or ""
-    return None
 
 
 def _cached_devices(sha):
@@ -188,32 +165,6 @@ def case_devices(blobs, fetch_blob):
                 for case in missing[sha]:
                     out[case] = list(values)
     return dict(sorted(out.items()))
-
-
-def setup_devices(sha, fetch_blob):
-    """[DEVICE values] of mt-tests/SETUP.txt (blob `sha`; None = no such file
-    -> []), or None when the file exists but couldn't be read (the response
-    then leaves out both `devices` and `setup_devices`).
-
-    Same fetch_blob and blob-sha cache as case_devices; the cache key is
-    tagged so the same blob parsed as INSTRUCTION.txt can't be mixed up."""
-    if sha is None:
-        return []
-    if not sha:
-        return None
-    key = ("SETUP", sha)
-    cached = _cached_devices(key)
-    if cached is not None:
-        return list(cached)
-    try:
-        raw = fetch_blob(sha)
-    except SourceError:
-        return None
-    if raw is None:
-        return None
-    values = setup_device_lines(decode_text(raw))
-    _cache_devices(key, values)
-    return list(values)
 
 
 def decode_base64_content(payload):

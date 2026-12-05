@@ -34,7 +34,6 @@ class State:
         self.tree_page_size = 1000
         self.fail_user = None           # HTTP status for GET /user
         self.fail_blobs = False         # answer GET .../git/blobs/<sha> with 500
-        self.fail_blob_texts = set()    # ... or only for blobs holding one of these texts
         self.blobs = {}                 # blob sha -> file text (files given with content)
         self.commits = []               # POST .../contents bodies that created a branch
         self.pulls = []                 # POST .../pulls bodies (+ "number", "repo")
@@ -132,7 +131,7 @@ class FakeGitea(BaseHTTPRequestHandler):
                 return self.reply(200, [{"type": "dir", "name": "x"}])
             return self.reply(404, {"message": "GetContentsOrList", "errors": []})
         if rest[:2] == ["git", "blobs"] and len(rest) == 3:
-            if st.fail_blobs or st.blobs.get(rest[2]) in st.fail_blob_texts:
+            if st.fail_blobs:
                 return self.reply(500, {"message": "boom"})
             if rest[2] not in st.blobs:
                 return self.reply(404, {"message": "object does not exist"})
