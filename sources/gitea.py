@@ -19,7 +19,7 @@ import urllib.request
 
 from sources import (PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree, check_test_paths,
                      decode_base64_content, forbidden, instruction_blobs, override_url, recipes_from_tree,
-                     require_http, test_files)
+                     require_http, setup_blob, setup_devices, test_files)
 
 KIND = "gitea"
 LABEL = "Gitea"
@@ -208,11 +208,13 @@ def _read_blob(cfg, repo, sha):
 
 
 def list_cases(cfg, repo, ref, devices=True):
-    """{repo, ref, cases, recipes[, devices]} for that branch. Unknown branch -> not_found.
+    """{repo, ref, cases, recipes[, devices, setup_devices]} for that branch.
+    Unknown branch -> not_found.
 
     devices: {case: [raw DEVICE values]} from each case's INSTRUCTION.txt
     header, read in parallel as blobs named by the tree (cached by blob sha).
-    Left out when devices=False or when a file couldn't be read."""
+    setup_devices: [raw DEVICE values] of mt-tests/SETUP.txt ([] without one).
+    Both left out when devices=False or when a file couldn't be read."""
     entries = []
     for page in range(1, TREE_MAX_PAGES + 1):
         status, payload = _get(cfg, f"{_repo_path(repo)}/git/trees/{_ref(ref)}",
@@ -233,7 +235,10 @@ def list_cases(cfg, repo, ref, devices=True):
         found = case_devices({case: blobs[case] for case in cases if case in blobs},
                              lambda sha: _read_blob(cfg, repo, sha))
         if found is not None and set(found) == set(cases):
-            out["devices"] = found
+            setup = setup_devices(setup_blob(entries), lambda sha: _read_blob(cfg, repo, sha))
+            if setup is not None:
+                out["devices"] = found
+                out["setup_devices"] = setup
     return out
 
 

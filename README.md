@@ -143,7 +143,7 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
 | `GET /template?platform=` | example `.monkeytester/build-<platform>.sh` |
 | `GET /repos/<owner>/<repo>[?branch=]` | check a repo (and branch) |
 | `GET /repos/<owner>/<repo>/branches` | the repo's branches |
-| `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, and each case's `DEVICE` lines (`devices`, see below) |
+| `GET /repos/<owner>/<repo>/cases?ref=` | test cases on a ref, the build scripts present, each case's `DEVICE` lines (`devices`) and `mt-tests/SETUP.txt`'s (`setup_devices`), see below |
 | `POST /repos/<owner>/<repo>/tests` | capability `write_tests`: open a pull request adding a recorded test file (see below) |
 | `POST /builds` | queue a build; `GET /builds/<ref>` its status |
 | `GET /builds/<ref>/log?offset=` | the build log from `offset` |
@@ -162,7 +162,8 @@ except `GET /health` needs the pairing token when `PLUGIN_TOKEN` is set.
   "devices": {
     "login": ["ios, physical", "android, virtual = MT_Pixel"],
     "onboarding": []
-  }
+  },
+  "setup_devices": ["android, physical"]
 }
 ```
 
@@ -175,12 +176,23 @@ lines and `#` lines are allowed) and ends at the first other line, the same way
 the MonkeyTester runner reads it. The plugin passes the values through without
 interpreting them; the viewer parses them.
 
+`setup_devices` lists the raw `DEVICE` values of `mt-tests/SETUP.txt` (the
+run-wide file at the tests root), in file order, trimmed. SETUP.txt has no
+header: a `DEVICE: value` line counts anywhere in the file (key
+case-insensitive), mixed with the case-order lines and the other keys, which
+are ignored here. It is sent whenever `devices` is, and is `[]` when the branch
+has no SETUP.txt or the file has no `DEVICE` line. `devices` stays each case's
+own `INSTRUCTION.txt` lines: the plugin doesn't merge the two; the viewer uses
+a case's own lines when it has any, else `setup_devices`.
+
 The plugin reads every `INSTRUCTION.txt` as a git blob named by the branch's
 tree, in parallel, and caches the result by blob sha, so a later listing only
 reads files that changed. On GitHub, when the recursive tree is truncated, the
-contents-API answers it already makes carry the files, so no extra request is
-needed. If any file can't be read, `devices` is left out of the answer, which
-the contract reads as "unknown" (the cases list still comes back).
+contents-API answers it already makes carry the files, so only SETUP.txt
+costs one more contents request. SETUP.txt is read the same way and cached by
+blob sha too. If any of these files can't be read, both `devices` and
+`setup_devices` are left out of the answer, which the contract reads as
+"unknown" (the cases list still comes back).
 `POST /builds` does not read these files.
 
 ### Recorded tests: `POST /repos/<owner>/<repo>/tests`
