@@ -34,8 +34,9 @@ Environment:
                            seconds per platform build (default 3600)
   BUILD_LOCAL_IMPORT       first start only: import url + token + user from
                            this gitea_config.json (the viewer's old Gitea file)
+  BUILD_PLUGIN_ACCESS_LOG  non-empty: log every HTTP request to stderr
 
-Standard library only, Python 3.9+, Linux and macOS.
+Standard library only, Python 3.10+, Linux and macOS.
 """
 from __future__ import annotations
 
