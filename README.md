@@ -45,6 +45,7 @@ git clone <repo-url> MonkeyTester-Plugin-Build-Local
 cd MonkeyTester-Plugin-Build-Local
 nix run .            # plugin on :8094
 nix run .#tests      # unit tests against the fake Gitea/GitHub
+nix develop          # shell with python3 and git
 ```
 
 The flake builds from git-tracked files only, so `git add` new files before
@@ -77,6 +78,7 @@ python3 -m unittest discover -s tests -v
 | `BUILD_LOCAL_PLATFORMS` | auto-detect | e.g. `android` to force Android only |
 | `BUILD_LOCAL_TIMEOUT_ANDROID` / `BUILD_LOCAL_TIMEOUT_IOS` | `3600` | seconds a platform's build script may run |
 | `BUILD_LOCAL_IMPORT` | unset | first start only: import `url` + `token` + `user` from this `gitea_config.json` (the viewer's old Gitea settings file) as a Gitea code host |
+| `BUILD_PLUGIN_ACCESS_LOG` | unset | any non-empty value logs every HTTP request to stderr (off by default) |
 
 The token is plaintext at rest in `config.json` (mode 0600): the plugin reads it
 without a person present, so encrypting it on the same disk would not add real
@@ -232,7 +234,9 @@ from `base` with ONE commit holding the file(s) and opens a pull request into
 | 409 | `case_exists` | `new_case: true` and `mt-tests/<case>` exists on `base` |
 | 409 | `file_exists` | `mt-tests/<case>/<file>` exists on `base` (never overwritten) |
 | 409 | `not_configured` | no code host token saved |
-| 413 | `too_large` | `content` over 256 KiB |
+| 413 | `too_large` | `content` or `instruction` over 256 KiB, or the request body over 1 MiB |
+| 400 / 502 | `forge_refused` | the code host answered another error (its 4xx → 400, its 5xx → 502) |
+| 502 | `forge_unreachable` | the code host could not be reached |
 
 Errors use the usual `{"error": ..., "code": ...}` body (plus `forge_status`
 when the code host answered). On GitHub the commit is made with the git data API

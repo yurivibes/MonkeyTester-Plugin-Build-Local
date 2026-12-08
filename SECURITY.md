@@ -11,9 +11,10 @@ port, bind and auth, and the hardening tiers) lives in the MonkeyTester repo's
 
 ## Threat model
 
-- **Where:** a home LAN (192.168.125.0/24), one user. The plugin runs on the Mac
-  (192.168.125.71, LaunchAgent) or a Linux host (systemd user unit, Android only).
-  The MonkeyTester viewer on the Linux host (192.168.125.70) calls it over the LAN.
+- **Where:** a home LAN, one user. The plugin runs on the Mac (e.g. 192.168.1.20,
+  LaunchAgent) or a Linux host (systemd user unit, Android only). The MonkeyTester
+  viewer on the Linux host (e.g. 192.168.1.10) calls it over the LAN. These
+  addresses are examples; use your own.
 - **Who we defend against:** other devices on the LAN (guests, a compromised IoT
   device, a browser page making requests to LAN addresses) that can reach port 8094.
 - **Not in scope:** an attacker who already has a shell as the plugin's user, or who
