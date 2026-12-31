@@ -108,7 +108,7 @@ class PluginCase(unittest.TestCase):
         self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        self.dir = Path(os.path.realpath(tmp.name))   # out_dir() is realpath-resolved
         self.state_dir = self.dir / "state"
         self.record = self.dir / "viewer_records.jsonl"
         self.viewer = helpers.FakeViewer(self.record)
