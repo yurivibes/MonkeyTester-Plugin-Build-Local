@@ -36,7 +36,7 @@ port, bind and auth, and the hardening tiers) lives in the MonkeyTester repo's
 | Build environment | The plugin's own secrets (`PLUGIN_TOKEN`, `BUILD_LOCAL_IMPORT`, and any `GIT_CONFIG_*` it was started with) are removed from the environment of git, the build scripts and `submit.py`. |
 | Paths | Checkouts, build output and logs are resolved with `realpath` and must stay under their root (`commonpath`); `..`, absolute parts, NUL and symlinks out are refused. Build refs must match `br_<16 hex>`. |
 | HTTP | Bodies over 1 MiB → 413 (checked from `Content-Length` before reading), chunked bodies → 411, bad JSON / bad `Content-Length` → 400, 60 s socket timeout per request. Unexpected errors answer `{"error": "internal error: <Type>"}` — the traceback goes to the plugin's log only. |
-| Outbound URLs | `urlopen` only ever opens `http://` / `https://` URLs (code host API, viewer `/health`, viewer `submit.py`). |
+| Outbound URLs | `urlopen` only ever opens `http://` / `https://` URLs (code host API, viewer `/health`, viewer `submit.py`). Code host API calls follow a redirect only for `GET`/`HEAD`, only to `http(s)://`, and drop the `Authorization` header when it leads to another host (a write answered with a redirect is not replayed). |
 
 ## Token setup
 
