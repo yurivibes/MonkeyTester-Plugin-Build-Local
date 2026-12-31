@@ -13,9 +13,12 @@ GET /docs serves README.md as an HTML page (docs_page.py, needs the pairing
 token like every route but /health); /health says "docs": "/docs" while
 README.md is readable.
 
-This file: HTTP routing, the pairing token, JSON errors, the config file
-(code host + token + viewer URL, mode 0600), platform detection. The build
-queue is runner.py; code host access is sources/.
+This file: HTTP routing, the pairing token, JSON error replies, the Plugin
+(health, config, builds, recorded tests) and the server's start/stop. The
+helpers it uses live in plugin_core.py (identity, PluginError, log),
+validation.py (request checks), config_store.py (config.json, mode 0600) and
+host.py (platform detection, bind check); every name they define is
+re-exported here. The build queue is runner.py; code host access is sources/.
 
 Entry point: python3 build_plugin.py
 
@@ -41,12 +44,10 @@ Standard library only, Python 3.10+, Linux and macOS.
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import threading
 import traceback
@@ -56,15 +57,16 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from config_store import (ConfigStore, VIEWER_SERVICE, check_viewer,  # noqa: E402,F401 - re-exported
+                          normalize_viewer_url, public_config)
+from docs_page import docs_html  # noqa: E402
+from host import LOOPBACK_NAMES, bind_error, detect_platforms, is_loopback  # noqa: E402,F401 - re-exported
 from plugin_core import (CAPABILITIES, CONTRACT, CONTRACT_VERSION, DEFAULT_KIND,  # noqa: E402,F401 - re-exported
                          PLUGIN_NAME, PLUGIN_VERSION, STATUS_FOR_CODE, PluginError, log, now_iso,
                          source_call)
 import runner as runner_mod  # noqa: E402
-from docs_page import docs_html  # noqa: E402
 import sources  # noqa: E402
 from sources import PLATFORMS, RECIPES, SourceError  # noqa: E402
-from config_store import (ConfigStore, VIEWER_SERVICE, check_viewer,  # noqa: E402,F401 - re-exported
-                          normalize_viewer_url, public_config)
 from validation import (  # noqa: E402,F401 - re-exported
                         BRANCH_RE, CASE_RE, MAX_TEST_CONTENT, REPO_PART_RE, REQUEST_ID_RE, TEST_CASE_RE,
                         TEST_FILE_RE, check_repo_name, check_branch, _utf8_text, check_write_tests)
@@ -72,72 +74,15 @@ from validation import (  # noqa: E402,F401 - re-exported
 DEFAULT_PORT = 8094
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 60              # seconds a client may take per socket read
-LOOPBACK_NAMES = ("localhost", "localhost.", "ip6-localhost")
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 README_PATH = Path(__file__).resolve().parent / "README.md"   # GET /docs, read per request
 DOCS_CSP = ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
             "form-action 'none'; frame-ancestors 'none'")
 
 
-def is_loopback(host):
-    """True when `host` (a PLUGIN_HOST value) only listens on this machine."""
-    host = (host or "").strip().strip("[]").lower()
-    if host in LOOPBACK_NAMES:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def bind_error(host, token):
-    """The reason this bind is refused, or None. A non-loopback bind (LAN,
-    0.0.0.0, ::) runs builds for anyone who can reach the port, so it needs a
-    pairing token; loopback may run without one."""
-    if (token or "").strip() or is_loopback(host):
-        return None
-    return (f"refusing to listen on {host or 'all interfaces'} without a pairing token: "
-            "anyone on the network could run builds (code execution) on this host. "
-            "Set PLUGIN_TOKEN to a long random secret (e.g. `python3 -c "
-            "'import secrets; print(secrets.token_urlsafe(32))'`) in the service "
-            "environment (launchd plist EnvironmentVariables / systemd Environment=) "
-            "and enter the same token for the plugin in the viewer's Settings, or set "
-            "PLUGIN_HOST=127.0.0.1 to listen on this machine only. See SECURITY.md.")
-
-
 def state_dir():
     d = os.environ.get("BUILD_PLUGIN_STATE_DIR") or f"~/.config/monkeytester-{PLUGIN_NAME}"
     return Path(d).expanduser()
-
-
-# ─── Platform detection ───
-
-def detect_platforms(env=None, system=None, home=None, run=subprocess.run):
-    """What this host can build: ios when `xcodebuild -version` works on macOS,
-    android when an Android SDK exists. BUILD_LOCAL_PLATFORMS overrides."""
-    env = os.environ if env is None else env
-    override = (env.get("BUILD_LOCAL_PLATFORMS") or "").strip()
-    if override:
-        wanted = {p.strip().lower() for p in override.split(",") if p.strip()}
-        unknown = sorted(wanted - set(PLATFORMS))
-        if unknown:
-            log(f"BUILD_LOCAL_PLATFORMS: ignoring unknown platform(s) {', '.join(unknown)}")
-        return [p for p in PLATFORMS if p in wanted]
-    system = sys.platform if system is None else system
-    home = Path.home() if home is None else Path(home)
-    found = []
-    sdks = [env.get("ANDROID_HOME"), env.get("ANDROID_SDK_ROOT"),
-            str(home / "Library" / "Android" / "sdk"), str(home / "Android" / "Sdk")]
-    if any(s and Path(s).expanduser().is_dir() for s in sdks):
-        found.append("android")
-    if system == "darwin":
-        try:
-            if run(["xcodebuild", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=60).returncode == 0:
-                found.append("ios")
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return [p for p in PLATFORMS if p in found]
 
 
 # ─── Request handling ───
