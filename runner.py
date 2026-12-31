@@ -15,6 +15,12 @@ the plugin stopped is marked failed ("interrupted") at the next start. Each
 build's files live in <state>/out/<build_ref>/ (build.log, <platform>-build.log,
 the app files, submit.py); only the newest KEEP_OUT builds keep them.
 
+This file: the queue, the worker thread, builds.json and the build sequence.
+The steps live in build_steps.py (fetch, upload), process_group.py (running
+a step in its own process group) and build_env.py (child environments,
+timeouts); state_files.py has the JSON and path helpers. Every name those
+modules used to define here is re-exported.
+
 Standard library only.
 """
 from __future__ import annotations
@@ -24,34 +30,27 @@ import json
 import re
 import secrets
 import shutil
-import sys
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from build_env import (DEFAULT_TIMEOUT, ERROR_LINE_RE, ERROR_STRIP_RE, GIT_PROTOCOLS,  # noqa: F401 - re-exported
                        MAX_ERROR_CHARS, MAX_ERROR_LINES, PRIVATE_ENV, _seconds, build_error_message, child_env,
                        git_env, git_protocols, platform_timeout)
-import sources
-from sources import PLATFORMS, RECIPES
+from build_steps import FETCH_TIMEOUT, SUBMIT_WAIT, UPLOAD_TIMEOUT, BuildStepsMixin  # noqa: F401 - re-exported
 from process_group import Cancelled, ProcessGroupMixin, Stopping  # noqa: F401 - re-exported
+from sources import PLATFORMS, RECIPES
 from state_files import contained, read_json, write_private_json  # noqa: F401 - re-exported
 
 MAX_BUILDS = 500          # records kept in builds.json
 KEEP_OUT = 50             # builds whose out dir (logs, apps) is kept
-FETCH_TIMEOUT = 1800
-UPLOAD_TIMEOUT = 1800
-SUBMIT_WAIT = 3600        # submit.py --timeout (unused with --no-wait, kept for older viewers)
 KILL_GRACE = 10.0         # SIGTERM -> SIGKILL
 APP_NAMES = {"android": "app.apk", "ios": "app.ipa"}
 JOB_NAMES = {"android": "Android", "ios": "iOS", "upload": "Upload"}
 BUILD_REF_RE = re.compile(r"^br_[0-9a-f]{16}$")
 
 
-class Runner(ProcessGroupMixin):
+class Runner(BuildStepsMixin, ProcessGroupMixin):
     def __init__(self, directory, load_config, platforms, log=None):
         self.dir = Path(directory)
         self.path = self.dir / "builds.json"
@@ -349,99 +348,6 @@ class Runner(ProcessGroupMixin):
                 self._finish(target, "success", None)
             self._save()
             note(f"done: {target['conclusion']}")
-
-    def _fetch(self, rec, logf, note):
-        """(checkout path, None) or (None, error message)."""
-        cfg = self.load_config()
-        kind = rec.get("forge_kind") or cfg.get("forge_kind")
-        source = sources.get(kind)
-        if source is None or not cfg.get("token"):
-            return None, "build-local is not configured (no code host token)"
-        if kind != cfg.get("forge_kind"):
-            return None, f"the code host changed from {kind} to {cfg.get('forge_kind')}"
-        owner, name = rec["repo"].split("/", 1)
-        branch = rec["branch"]
-        if not isinstance(branch, str) or not branch or branch.startswith("-") or ".." in branch:
-            return None, "invalid branch name"
-        try:
-            checkout = contained(self.dir / "checkouts", kind, owner, name)
-        except ValueError:
-            return None, "invalid repo name"
-        url = source.clone_url(cfg, rec["repo"])
-        protocols = git_protocols(source)
-        if urllib.parse.urlsplit(url).scheme not in protocols:
-            return None, "the clone URL uses a transport build-local does not allow"
-        env = git_env(source.git_auth_config(cfg, rec["repo"]), protocols)
-        steps = []
-        if not (checkout / ".git").is_dir():
-            checkout.mkdir(parents=True, exist_ok=True)
-            steps += [["git", "init", "-q"], ["git", "remote", "add", "--", "origin", url]]
-        else:
-            steps.append(["git", "remote", "set-url", "--", "origin", url])
-        # `--` ends the options: a request value can never become a git option.
-        steps += [["git", "fetch", "--depth", "1", "--", "origin", f"refs/heads/{branch}"],
-                  ["git", "checkout", "--force", "FETCH_HEAD", "--"],
-                  ["git", "clean", "-ffdx"]]
-        for argv in steps:
-            self._check()
-            rc, outcome = self._git(argv, checkout, env, logf)
-            if outcome == "exited" and rc != 0 and argv[1:3] == ["remote", "set-url"]:
-                # A checkout whose first fetch stopped between `git init` and
-                # `git remote add` has no origin; set-url can't fix that, add it.
-                rc, outcome = self._git(["git", "remote", "add", "--", "origin", url], checkout, env, logf)
-            if outcome == "timeout":
-                return None, f"`git {argv[1]}` timed out after {FETCH_TIMEOUT} s"
-            if rc != 0:
-                return None, f"`git {argv[1]}` exited with status {rc} (see the log)"
-        if (checkout / ".gitmodules").is_file():
-            argv = ["git", "submodule", "update", "--init", "--recursive", "--depth", "1"]
-            rc, outcome = self._git(argv, checkout, env, logf)
-            if rc != 0 or outcome != "exited":
-                return None, f"`git submodule update` failed (status {rc})"
-        return checkout, None
-
-    def _git(self, argv, cwd, env, logf):
-        logf.write(f"$ {' '.join(argv)}\n".encode())
-        logf.flush()
-        return self._run(argv, cwd, env, [logf], FETCH_TIMEOUT)
-
-    def _upload(self, rec, checkout, out, built, failed, logf, note):
-        """(ok, error): download the viewer's submit.py and run it with --no-wait."""
-        cfg = self.load_config()
-        viewer = (cfg.get("viewer_url") or "").rstrip("/")
-        if not viewer:
-            return False, "no viewer_url configured"
-        submit = out / "submit.py"
-        note(f"Upload: GET {viewer}/ci/submit.py")
-        try:
-            sources.require_http(viewer)
-            with urllib.request.urlopen(f"{viewer}/ci/submit.py", timeout=30) as resp:  # nosec B310 - http(s) checked
-                submit.write_bytes(resp.read())
-        except sources.SourceError as e:
-            note(f"Upload: viewer_url: {e}")
-            return False, f"viewer_url: {e}"
-        except (urllib.error.URLError, OSError) as e:
-            msg = f"could not download submit.py from the viewer: {getattr(e, 'reason', e)}"
-            note(f"Upload: {msg}")
-            return False, msg
-        argv = [sys.executable, str(submit), "--url", viewer, "--no-wait"]
-        for p, app in built.items():
-            argv += [f"--{p}-app", str(app)]
-        # Request- and log-derived values ride as --flag=value, so a value
-        # starting with "-" (an error line) can't be taken for another option.
-        for p, (msg, plog) in failed.items():
-            argv += [f"--{p}-build-error={msg}", f"--{p}-build-log", str(plog)]
-        argv += ["--tests-dir", "mt-tests", f"--branch={rec['branch']}", f"--repo={rec['repo']}",
-                 f"--cases={','.join(rec.get('cases') or [])}", f"--build-request={rec['request_id']}",
-                 "--timeout", str(SUBMIT_WAIT)]
-        note("Upload: python3 submit.py " + " ".join(argv[3:]))
-        rc, outcome = self._run(argv, checkout, child_env(), [logf], UPLOAD_TIMEOUT)
-        if outcome == "timeout":
-            return False, f"submit.py timed out after {UPLOAD_TIMEOUT} s"
-        if rc != 0:
-            note(f"Upload: submit.py exited with status {rc}")
-            return False, f"the viewer refused the upload (submit.py exited with status {rc})"
-        return True, None
 
     def _prune_out(self):
         root = self.dir / "out"

@@ -1398,8 +1398,10 @@ class PathAndGitUnitTests(unittest.TestCase):
             build_plugin.check_viewer("file:///etc")
 
     def test_no_shell_true_anywhere(self):
-        for f in ("build_plugin.py", "runner.py", "sources/gitea.py", "sources/github.py"):
-            self.assertNotIn("shell=True", (ROOT / f).read_text(), f)
+        files = sorted(ROOT.glob("*.py")) + sorted((ROOT / "sources").glob("*.py"))
+        self.assertIn(ROOT / "runner.py", files)
+        for f in files:
+            self.assertNotIn("shell=True", f.read_text(), f.name)
 
 
 class BuildHardeningTests(FixtureCase):
