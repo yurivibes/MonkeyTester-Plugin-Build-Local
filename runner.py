@@ -521,6 +521,10 @@ class Runner:
         for argv in steps:
             self._check()
             rc, outcome = self._git(argv, checkout, env, logf)
+            if outcome == "exited" and rc != 0 and argv[1:3] == ["remote", "set-url"]:
+                # A checkout whose first fetch stopped between `git init` and
+                # `git remote add` has no origin; set-url can't fix that, add it.
+                rc, outcome = self._git(["git", "remote", "add", "--", "origin", url], checkout, env, logf)
             if outcome == "timeout":
                 return None, f"`git {argv[1]}` timed out after {FETCH_TIMEOUT} s"
             if rc != 0:

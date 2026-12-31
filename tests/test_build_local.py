@@ -905,6 +905,18 @@ class BuildTests(FixtureCase):
         self.assertEqual(self.job(ref, "Android")["conclusion"], "success")
         self.assertEqual(len(self.records()), 1)
 
+    def test_checkout_without_origin_recovers(self):
+        # A first fetch stopped right after `git init` leaves a checkout with
+        # no origin remote; the next build must add it, not fail forever.
+        checkout = self.checkout("gitea")
+        checkout.mkdir(parents=True)
+        helpers.git(checkout, "init", "-q")
+        ref = self.start_build(branch="master", platforms=["android"], request_id="build_noorigin0000")
+        body = self.wait_state(ref)
+        self.assertEqual((body["state"], body["conclusion"]), ("completed", "success"), body.get("error"))
+        log, _ = self.build_log(ref)
+        self.assertIn(b"$ git remote add -- origin", log)
+
     def test_fetch_failure_nothing_uploaded(self):
         import shutil
         shutil.rmtree(self.fixtures / GHOST)
