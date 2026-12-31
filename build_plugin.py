@@ -13,9 +13,12 @@ GET /docs serves README.md as an HTML page (docs_page.py, needs the pairing
 token like every route but /health); /health says "docs": "/docs" while
 README.md is readable.
 
-This file: HTTP routing, the pairing token, JSON errors, the config file
-(code host + token + viewer URL, mode 0600), platform detection. The build
-queue is runner.py; code host access is sources/.
+This file: HTTP routing, the pairing token, JSON error replies, the Plugin
+(health, config, builds, recorded tests) and the server's start/stop. The
+helpers it uses live in plugin_core.py (identity, PluginError, log),
+validation.py (request checks), config_store.py (config.json, mode 0600) and
+host.py (platform detection, bind check); every name they define is
+re-exported here. The build queue is runner.py; code host access is sources/.
 
 Entry point: python3 build_plugin.py
 
@@ -41,101 +44,40 @@ Standard library only, Python 3.10+, Linux and macOS.
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import os
-import re
 import shutil
 import signal
-import subprocess
 import sys
 import threading
-import time
 import traceback
-import urllib.error
-import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import runner as runner_mod  # noqa: E402
+from config_store import (ConfigStore, VIEWER_SERVICE, check_viewer,  # noqa: E402,F401 - re-exported
+                          normalize_viewer_url, public_config)
 from docs_page import docs_html  # noqa: E402
+from host import LOOPBACK_NAMES, bind_error, detect_platforms, is_loopback  # noqa: E402,F401 - re-exported
+from plugin_core import (CAPABILITIES, CONTRACT, CONTRACT_VERSION, DEFAULT_KIND,  # noqa: E402,F401 - re-exported
+                         PLUGIN_NAME, PLUGIN_VERSION, STATUS_FOR_CODE, PluginError, log, now_iso,
+                         source_call)
+import runner as runner_mod  # noqa: E402
 import sources  # noqa: E402
 from sources import PLATFORMS, RECIPES, SourceError  # noqa: E402
+from validation import (  # noqa: E402,F401 - re-exported
+                        BRANCH_RE, CASE_RE, MAX_TEST_CONTENT, REPO_PART_RE, REQUEST_ID_RE, TEST_CASE_RE,
+                        TEST_FILE_RE, check_repo_name, check_branch, _utf8_text, check_write_tests)
 
-PLUGIN_NAME = "build-local"
-PLUGIN_VERSION = "0.1.0"
 DEFAULT_PORT = 8094
-CONTRACT = "monkeytester-build-plugin"
-CONTRACT_VERSION = 1
-CAPABILITIES = ["logs", "cancel", "write_tests"]
-DEFAULT_KIND = "gitea"
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 60              # seconds a client may take per socket read
-LOOPBACK_NAMES = ("localhost", "localhost.", "ip6-localhost")
-VIEWER_SERVICE = "monkeytester"   # the viewer's GET /health "service"
 TEMPLATES = Path(__file__).resolve().parent / "templates"
 README_PATH = Path(__file__).resolve().parent / "README.md"   # GET /docs, read per request
 DOCS_CSP = ("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
             "form-action 'none'; frame-ancestors 'none'")
-
-# owner/repo; neither part may be only dots.
-REPO_PART_RE = re.compile(r"^(?!\.+$)[A-Za-z0-9_.-]{1,100}$")
-# Git refs: no spaces, control chars, "..", "//", leading "/", trailing "/" or ".".
-BRANCH_RE = re.compile(r"^(?!.*\.\.)(?!/)(?!-)(?!.*//)(?!.*@\{)[^\s~^:?*\[\\\x00-\x1f\x7f]{1,250}(?<![/.])$")
-CASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
-# POST /repos/<o>/<r>/tests (capability write_tests)
-TEST_CASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-TEST_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.txt$")
-MAX_TEST_CONTENT = 256 * 1024     # bytes of UTF-8
-
-STATUS_FOR_CODE = {
-    "bad_request": 400, "unauthorized": 401, "not_found": 404, "not_configured": 409,
-    "forge_refused": 400, "forge_unreachable": 502, "internal": 500, "too_large": 413,
-    "forbidden": 403, "unknown_branch": 404, "unknown_case": 404, "case_exists": 409, "file_exists": 409,
-}
-
-
-class PluginError(Exception):
-    def __init__(self, message, code="bad_request", status=None, forge_status=None):
-        super().__init__(message)
-        self.code = code
-        self.status = status or STATUS_FOR_CODE.get(code, 400)
-        self.forge_status = forge_status
-
-
-def log(message):
-    print(f"{PLUGIN_NAME}: {message}", file=sys.stderr, flush=True)
-
-
-def is_loopback(host):
-    """True when `host` (a PLUGIN_HOST value) only listens on this machine."""
-    host = (host or "").strip().strip("[]").lower()
-    if host in LOOPBACK_NAMES:
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def bind_error(host, token):
-    """The reason this bind is refused, or None. A non-loopback bind (LAN,
-    0.0.0.0, ::) runs builds for anyone who can reach the port, so it needs a
-    pairing token; loopback may run without one."""
-    if (token or "").strip() or is_loopback(host):
-        return None
-    return (f"refusing to listen on {host or 'all interfaces'} without a pairing token: "
-            "anyone on the network could run builds (code execution) on this host. "
-            "Set PLUGIN_TOKEN to a long random secret (e.g. `python3 -c "
-            "'import secrets; print(secrets.token_urlsafe(32))'`) in the service "
-            "environment (launchd plist EnvironmentVariables / systemd Environment=) "
-            "and enter the same token for the plugin in the viewer's Settings, or set "
-            "PLUGIN_HOST=127.0.0.1 to listen on this machine only. See SECURITY.md.")
 
 
 def state_dir():
@@ -143,208 +85,7 @@ def state_dir():
     return Path(d).expanduser()
 
 
-def now_iso():
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
-
-
-# ─── Platform detection ───
-
-def detect_platforms(env=None, system=None, home=None, run=subprocess.run):
-    """What this host can build: ios when `xcodebuild -version` works on macOS,
-    android when an Android SDK exists. BUILD_LOCAL_PLATFORMS overrides."""
-    env = os.environ if env is None else env
-    override = (env.get("BUILD_LOCAL_PLATFORMS") or "").strip()
-    if override:
-        wanted = {p.strip().lower() for p in override.split(",") if p.strip()}
-        unknown = sorted(wanted - set(PLATFORMS))
-        if unknown:
-            log(f"BUILD_LOCAL_PLATFORMS: ignoring unknown platform(s) {', '.join(unknown)}")
-        return [p for p in PLATFORMS if p in wanted]
-    system = sys.platform if system is None else system
-    home = Path.home() if home is None else Path(home)
-    found = []
-    sdks = [env.get("ANDROID_HOME"), env.get("ANDROID_SDK_ROOT"),
-            str(home / "Library" / "Android" / "sdk"), str(home / "Android" / "Sdk")]
-    if any(s and Path(s).expanduser().is_dir() for s in sdks):
-        found.append("android")
-    if system == "darwin":
-        try:
-            if run(["xcodebuild", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                   timeout=60).returncode == 0:
-                found.append("ios")
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return [p for p in PLATFORMS if p in found]
-
-
-# ─── Config ───
-
-class ConfigStore:
-    """config.json: {forge_kind, forge_url, token, user, saved_at, viewer_url}."""
-
-    FIELDS = ("forge_kind", "forge_url", "token", "user", "saved_at", "viewer_url")
-
-    def __init__(self, path):
-        self.path = Path(path)
-        self.lock = threading.RLock()
-
-    def load(self):
-        cfg = {f: "" for f in self.FIELDS}
-        cfg["forge_kind"] = DEFAULT_KIND
-        stored = runner_mod.read_json(self.path, {})
-        cfg.update({k: v for k, v in stored.items() if k in cfg and isinstance(v, str)})
-        if cfg["forge_kind"] not in sources.KINDS:
-            cfg["forge_kind"] = DEFAULT_KIND
-        return cfg
-
-    def save(self, cfg):
-        with self.lock:
-            runner_mod.write_private_json(self.path, {f: cfg.get(f) or "" for f in self.FIELDS})
-
-    def bootstrap(self, env=None):
-        """First start with no config.json: import the viewer's old
-        gitea_config.json from $BUILD_LOCAL_IMPORT (url + token + user) as
-        forge_kind gitea. The source file is never changed."""
-        env = os.environ if env is None else env
-        source = (env.get("BUILD_LOCAL_IMPORT") or "").strip()
-        with self.lock:
-            if self.path.exists() or not source:
-                return False
-            path = Path(source).expanduser()
-            try:
-                with open(path) as f:
-                    stored = json.load(f)
-            except (OSError, ValueError) as e:
-                log(f"not importing {path}: {e.__class__.__name__}")
-                return False
-            if not isinstance(stored, dict):
-                return False
-            from sources import gitea
-            cfg = self.load()
-            cfg["forge_kind"] = "gitea"
-            try:
-                if isinstance(stored.get("url"), str) and stored["url"].strip():
-                    cfg["forge_url"] = gitea.normalize_url(stored["url"])
-            except SourceError:
-                pass
-            token = stored.get("token")
-            if isinstance(token, str) and token.strip():
-                cfg["token"] = token.strip()
-                cfg["user"] = stored["user"] if isinstance(stored.get("user"), str) else ""
-                cfg["saved_at"] = now_iso()
-            if not cfg["forge_url"] and not cfg["token"]:
-                return False
-            self.save(cfg)
-            what = " and ".join(k for k, ok in (("URL", cfg["forge_url"]), ("token", cfg["token"])) if ok)
-            log(f"imported the Gitea {what} from {path}")
-            return True
-
-
-def public_config(cfg):
-    token = cfg.get("token") or ""
-    return {
-        "forge_kind": cfg.get("forge_kind") or DEFAULT_KIND,
-        "forge_url": cfg.get("forge_url") or "",
-        "token": {"configured": bool(token), "last4": token[-4:] if len(token) >= 8 else "",
-                  "saved_at": (cfg.get("saved_at") or "") if token else ""},
-        "user": cfg.get("user") or "",
-        "viewer_url": cfg.get("viewer_url") or "",
-    }
-
-
-def normalize_viewer_url(url):
-    url = url.strip().rstrip("/")
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise PluginError("viewer_url must look like http://host:8089")
-    return url
-
-
-def check_viewer(url, timeout=10):
-    """Raise PluginError unless url answers GET /health as a MonkeyTester viewer."""
-    try:
-        sources.require_http(url)
-    except SourceError as e:
-        raise PluginError(f"viewer_url: {e}") from None
-    try:
-        with urllib.request.urlopen(f"{url}/health", timeout=timeout) as resp:  # nosec B310 - http(s) checked above
-            payload = json.loads(resp.read().decode() or "null")
-    except (urllib.error.URLError, OSError, ValueError, UnicodeDecodeError) as e:
-        raise PluginError(f"viewer_url {url} did not answer GET /health: "
-                          f"{getattr(e, 'reason', e.__class__.__name__)}") from None
-    if not isinstance(payload, dict) or payload.get("service") != VIEWER_SERVICE:
-        raise PluginError(f"viewer_url {url} is not a MonkeyTester viewer (GET /health)")
-
-
 # ─── Request handling ───
-
-def source_call(fn, *args):
-    """Run a source call, turning its SourceError into a PluginError."""
-    try:
-        return fn(*args)
-    except SourceError as e:
-        raise PluginError(str(e), e.code, e.status, e.forge_status) from None
-
-
-def check_repo_name(owner, repo):
-    if not (REPO_PART_RE.match(owner) and REPO_PART_RE.match(repo)):
-        raise PluginError(f"{owner}/{repo!s} is not owner/repo")
-    return f"{owner}/{repo}"
-
-
-def check_branch(branch, what="branch"):
-    if not isinstance(branch, str) or not BRANCH_RE.match(branch):
-        raise PluginError(f"invalid {what} name")
-    return branch
-
-
-def _utf8_text(value, field, required=True, limit=None):
-    """A request string checked to be UTF-8-encodable, non-empty when required
-    and at most `limit` bytes."""
-    if value is None and not required:
-        return ""
-    if not isinstance(value, str):
-        raise PluginError(f"{field} must be a string")
-    try:
-        size = len(value.encode("utf-8"))
-    except UnicodeEncodeError:
-        raise PluginError(f"{field} is not valid UTF-8") from None
-    if required and not value.strip():
-        raise PluginError(f"{field} must not be empty")
-    if limit is not None and size > limit:
-        raise PluginError(f"{field} is too large (max {limit} bytes)", "too_large")
-    return value
-
-
-def check_write_tests(data, now=None):
-    """The checked POST /repos/<o>/<r>/tests request, plus the branch to push
-    (`branch`). Never trusts the viewer: names, sizes and types are all checked
-    here before the code host is contacted."""
-    if not isinstance(data, dict):
-        raise PluginError("expected a JSON object")
-    base = check_branch(data.get("base"), "base branch")
-    case = data.get("case")
-    if not isinstance(case, str) or not TEST_CASE_RE.match(case):
-        raise PluginError("case must match ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-    file = data.get("file")
-    if not isinstance(file, str) or not TEST_FILE_RE.match(file):
-        raise PluginError("file must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\\.txt$")
-    if file.lower() == "instruction.txt":
-        raise PluginError("file must not be INSTRUCTION.txt")
-    new_case = data.get("new_case", False)
-    if not isinstance(new_case, bool):
-        raise PluginError("new_case must be true or false")
-    content = _utf8_text(data.get("content"), "content", limit=MAX_TEST_CONTENT)
-    instruction = ""
-    if new_case:
-        instruction = _utf8_text(data.get("instruction"), "instruction", limit=MAX_TEST_CONTENT)
-    title = _utf8_text(data.get("title"), "title", required=False, limit=1024).strip()
-    title = " ".join(title.split()) or f"Add recorded test {case}/{file}"
-    body = _utf8_text(data.get("body"), "body", required=False, limit=65536)
-    return {"base": base, "case": case, "new_case": new_case, "file": file, "content": content,
-            "instruction": instruction, "title": title, "body": body,
-            "branch": sources.record_branch(case, file, now)}
-
 
 class Plugin:
     def __init__(self, directory=None, pairing_token=None, platforms=None):

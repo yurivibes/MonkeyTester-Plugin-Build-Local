@@ -37,14 +37,15 @@ configuration and the endpoint list, see [README.md](README.md). For the threat 
 ┌─ build_plugin.py ─────────────────────────────────────────────────┐
 │  main() ► ThreadingHTTPServer ► Handler ► route()                 │
 │     Plugin (health, config, start_build, write_tests)             │
-│     ConfigStore (config.json)      detect_platforms()             │
+│     plugin_core.py   validation.py   config_store.py   host.py    │
 │              │                              │                     │
 │              ▼                              ▼                     │
 │   sources/__init__.py ──► gitea.py | github.py   (code host)      │
 │              │                                                    │
 │              ▼                                                    │
 │   runner.py  Runner: FIFO queue + one worker thread               │
-│     fetch ► build scripts (own process group) ► submit.py upload  │
+│     build_steps.py (fetch, upload)  process_group.py (each step)  │
+│     build_env.py (child env, timeouts)  state_files.py (JSON)     │
 │   docs_page.py: README.md ► HTML for GET /docs                    │
 └───────────────────────────────────────────────────────────────────┘
  state dir: config.json  builds.json  checkouts/  out/<build_ref>/
@@ -52,9 +53,17 @@ configuration and the endpoint list, see [README.md](README.md). For the threat 
 
 | File | Responsibility |
 |---|---|
-| `build_plugin.py` | Entry point. HTTP routing, pairing-token check, JSON errors, input validation (names, branches, test files), `config.json` store, platform detection, startup bind rules |
-| `runner.py` | Build queue and worker. Git fetch, running recipes, timeouts, cancel, log files, upload through `submit.py`, `builds.json`, pruning of `out/` |
-| `sources/__init__.py` | Shared code-host helpers: `PLATFORMS`, `RECIPES`, `mt-tests` case listing, `DEVICE` header parsing with a blob-sha cache, `get(kind)` |
+| `build_plugin.py` | Entry point. HTTP routing (`Handler`), pairing-token check, JSON error replies, `Plugin` (health, config, builds, recorded tests), `GET /docs` and `/template`, server start/stop. Re-exports every name of the four helper modules below |
+| `plugin_core.py` | Plugin identity (`PLUGIN_NAME`, contract, capabilities, `DEFAULT_KIND`), `PluginError` + `STATUS_FOR_CODE`, `log`, `source_call` |
+| `validation.py` | Allowlist regexes and checks for repo, branch, case, request id; `check_write_tests` (the `POST /repos/<o>/<r>/tests` body) |
+| `config_store.py` | `ConfigStore` (`config.json`, 0600; `BUILD_LOCAL_IMPORT` bootstrap), `public_config` (never the token), viewer URL check |
+| `host.py` | `detect_platforms`, `is_loopback` / `bind_error` (startup bind rules) |
+| `runner.py` | Build queue and worker: `Runner` (FIFO queue, `builds.json`, the build sequence, cancel, log reads, pruning of `out/`). Re-exports the names of the four modules below |
+| `build_steps.py` | `BuildStepsMixin`: git fetch into the checkout, upload through the viewer's `submit.py` |
+| `process_group.py` | `ProcessGroupMixin`: each step in its own process group, output to the logs, timeout/cancel/stop kill; `Cancelled`, `Stopping` |
+| `build_env.py` | Child environments (`child_env`, `git_env`: secrets stripped, git transports restricted), per-platform timeout, build error summary |
+| `state_files.py` | `write_private_json` (atomic, 0600), `read_json`, `contained` (path containment) |
+| `sources/__init__.py` | Shared code-host helpers: `PLATFORMS`, `RECIPES`, `mt-tests` case listing, `DEVICE` header parsing with a blob-sha cache, `forge_urlopen` (redirects never carry the token to another host), `get(kind)` |
 | `sources/gitea.py` | Gitea REST client: token check, repo/branches/cases, clone URL and git auth, `write_tests` |
 | `sources/github.py` | GitHub REST client (also GitHub Enterprise Server API base): same functions as `gitea.py` |
 | `docs_page.py` | Small Markdown to HTML renderer for `GET /docs` (strict CSP, no scripts) |
@@ -176,11 +185,11 @@ The viewer polls `GET /builds/<ref>` and tails `GET /builds/<ref>/log?offset=`
 - **Add a code host:** new module in `sources/` with the same functions, then register it in
   `sources.get()` and `sources.KINDS`. Add a fake in `tests/`.
 - **Add a platform:** extend `PLATFORMS`, `RECIPES`, and `runner.APP_NAMES` / `JOB_NAMES`, plus
-  detection in `detect_platforms`. The contract is owned by the MonkeyTester repo.
+  detection in `detect_platforms` (`host.py`). The contract is owned by the MonkeyTester repo.
 - **Do not change:** the contract name and version, the `MT_*` variable names, the recipe paths
   (`.monkeytester/build-<platform>.sh`) or the `mt-tests/<case>/INSTRUCTION.txt` layout. App repos
   and the viewer depend on them.
-- **Do not weaken:** the token handling (`child_env`, `git_env`), the `contained()` path checks,
+- **Do not weaken:** the token handling (`child_env`, `git_env`, `forge_urlopen`), the `contained()` path checks,
   the branch and name regexes, or the rule that `write_tests` only creates new `mt-record/...`
   branches.
 - **Not shared state safe:** one `Runner` per state dir. Two plugins on one directory are not

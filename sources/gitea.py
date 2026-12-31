@@ -18,8 +18,8 @@ import urllib.parse
 import urllib.request
 
 from sources import (PLATFORMS, RECIPES, SourceError, case_devices, cases_from_tree, check_test_paths,
-                     decode_base64_content, forbidden, instruction_blobs, override_url, recipes_from_tree,
-                     require_http, test_files)
+                     decode_base64_content, forbidden, forge_urlopen, instruction_blobs, override_url,
+                     recipes_from_tree, require_http, test_files)
 
 KIND = "gitea"
 LABEL = "Gitea"
@@ -55,7 +55,7 @@ def api(url, token, method, path, params=None, timeout=20, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(require_http(full), data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosec B310 - require_http: http(s) only
+        with forge_urlopen(req, timeout) as resp:  # nosec B310 - require_http: http(s) only
             status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         with e:
@@ -188,12 +188,19 @@ def list_branches(cfg, repo):
     """{repo, default, branches}: every branch (paged), default first."""
     default = _default_branch(cfg, repo)
     names = []
+    page_size = None
     for page in range(1, BRANCH_MAX_PAGES + 1):
         status, payload = _get(cfg, f"{_repo_path(repo)}/branches", {"page": page, "limit": BRANCH_PAGE})
         if status != 200 or not isinstance(payload, list):
             raise refused("Listing branches failed", status, payload)
+        if not payload:
+            break
         names += [b["name"] for b in payload if isinstance(b, dict) and b.get("name") and b["name"] not in names]
-        if len(payload) < BRANCH_PAGE:
+        # Gitea caps `limit` at its [api] MAX_RESPONSE_ITEMS, which may be
+        # below BRANCH_PAGE: the first page's length is the real page size,
+        # and only a page shorter than that is the last one.
+        page_size = page_size or len(payload)
+        if len(payload) < page_size:
             break
     names.sort(key=lambda n: (n != default, n.lower()))
     return {"repo": repo, "default": default, "branches": names}

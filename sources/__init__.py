@@ -33,6 +33,8 @@ import base64
 import binascii
 import re
 import threading
+import urllib.parse
+import urllib.request
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -191,6 +193,56 @@ def require_http(url):
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         raise SourceError("only http:// and https:// URLs are allowed", "bad_request", 400)
     return url
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return scheme, (parts.hostname or "").lower(), port or {"http": 80, "https": 443}.get(scheme)
+
+
+def same_origin(old, new):
+    """True when `new` is on the same host as `old`: same scheme and port, or
+    the same host upgraded from http to https."""
+    o_scheme, o_host, o_port = _origin(old)
+    n_scheme, n_host, n_port = _origin(new)
+    if not o_host or o_host != n_host:
+        return False
+    return (o_scheme, o_port) == (n_scheme, n_port) or (o_scheme, n_scheme) == ("http", "https")
+
+
+class _ForgeRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects for code host API calls (the default handler forwards every
+    header, Authorization included, to whatever host a 30x names, and replays
+    a redirected POST as a GET):
+
+    - only GET/HEAD follow a redirect; any other method gets the 30x answer
+      itself, so a write is never silently turned into a read,
+    - only to http(s)://,
+    - the Authorization header is dropped when the redirect leaves the host
+      the request was made to, so the token never reaches another server."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.get_method() not in ("GET", "HEAD"):
+            return None
+        if urllib.parse.urlsplit(newurl).scheme.lower() not in ("http", "https"):
+            return None
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not same_origin(req.full_url, new.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_FORGE_OPENER = urllib.request.build_opener(_ForgeRedirect)
+
+
+def forge_urlopen(req, timeout):
+    """urlopen for code host API calls: redirects as in _ForgeRedirect."""
+    return _FORGE_OPENER.open(req, timeout=timeout)
 
 
 def override_url(template, repo):

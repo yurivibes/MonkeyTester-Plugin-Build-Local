@@ -268,6 +268,13 @@ never pushes to an existing branch) and stays out of every log and git config. B
 process group is terminated), and `GET /builds/<ref>/log` to watch what it is
 doing.
 
+## Code layout
+
+`build_plugin.py` (HTTP routes, `Plugin`) uses `plugin_core.py`, `validation.py`,
+`config_store.py` and `host.py`; `runner.py` (build queue) uses `build_steps.py`,
+`process_group.py`, `build_env.py` and `state_files.py`; code host calls live in
+`sources/`. [ARCHITECTURE.md](ARCHITECTURE.md) has the full module map.
+
 ## Tests
 
 `python3 -m unittest discover -s tests -v` — fake Gitea, fake GitHub and a fake
