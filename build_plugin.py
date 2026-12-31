@@ -50,7 +50,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -61,18 +60,15 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from plugin_core import (CAPABILITIES, CONTRACT, CONTRACT_VERSION, DEFAULT_KIND,  # noqa: E402,F401 - re-exported
+                         PLUGIN_NAME, PLUGIN_VERSION, STATUS_FOR_CODE, PluginError, log, now_iso,
+                         source_call)
 import runner as runner_mod  # noqa: E402
 from docs_page import docs_html  # noqa: E402
 import sources  # noqa: E402
 from sources import PLATFORMS, RECIPES, SourceError  # noqa: E402
 
-PLUGIN_NAME = "build-local"
-PLUGIN_VERSION = "0.1.0"
 DEFAULT_PORT = 8094
-CONTRACT = "monkeytester-build-plugin"
-CONTRACT_VERSION = 1
-CAPABILITIES = ["logs", "cancel", "write_tests"]
-DEFAULT_KIND = "gitea"
 MAX_BODY = 1024 * 1024
 REQUEST_TIMEOUT = 60              # seconds a client may take per socket read
 LOOPBACK_NAMES = ("localhost", "localhost.", "ip6-localhost")
@@ -92,24 +88,6 @@ REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 TEST_CASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TEST_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\.txt$")
 MAX_TEST_CONTENT = 256 * 1024     # bytes of UTF-8
-
-STATUS_FOR_CODE = {
-    "bad_request": 400, "unauthorized": 401, "not_found": 404, "not_configured": 409,
-    "forge_refused": 400, "forge_unreachable": 502, "internal": 500, "too_large": 413,
-    "forbidden": 403, "unknown_branch": 404, "unknown_case": 404, "case_exists": 409, "file_exists": 409,
-}
-
-
-class PluginError(Exception):
-    def __init__(self, message, code="bad_request", status=None, forge_status=None):
-        super().__init__(message)
-        self.code = code
-        self.status = status or STATUS_FOR_CODE.get(code, 400)
-        self.forge_status = forge_status
-
-
-def log(message):
-    print(f"{PLUGIN_NAME}: {message}", file=sys.stderr, flush=True)
 
 
 def is_loopback(host):
@@ -141,10 +119,6 @@ def bind_error(host, token):
 def state_dir():
     d = os.environ.get("BUILD_PLUGIN_STATE_DIR") or f"~/.config/monkeytester-{PLUGIN_NAME}"
     return Path(d).expanduser()
-
-
-def now_iso():
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
 # ─── Platform detection ───
@@ -277,14 +251,6 @@ def check_viewer(url, timeout=10):
 
 
 # ─── Request handling ───
-
-def source_call(fn, *args):
-    """Run a source call, turning its SourceError into a PluginError."""
-    try:
-        return fn(*args)
-    except SourceError as e:
-        raise PluginError(str(e), e.code, e.status, e.forge_status) from None
-
 
 def check_repo_name(owner, repo):
     if not (REPO_PART_RE.match(owner) and REPO_PART_RE.match(repo)):
