@@ -21,12 +21,9 @@ from __future__ import annotations
 
 import collections
 import json
-import os
 import re
 import secrets
 import shutil
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -40,6 +37,7 @@ from build_env import (DEFAULT_TIMEOUT, ERROR_LINE_RE, ERROR_STRIP_RE, GIT_PROTO
                        git_env, git_protocols, platform_timeout)
 import sources
 from sources import PLATFORMS, RECIPES
+from process_group import Cancelled, ProcessGroupMixin, Stopping  # noqa: F401 - re-exported
 from state_files import contained, read_json, write_private_json  # noqa: F401 - re-exported
 
 MAX_BUILDS = 500          # records kept in builds.json
@@ -53,15 +51,7 @@ JOB_NAMES = {"android": "Android", "ios": "iOS", "upload": "Upload"}
 BUILD_REF_RE = re.compile(r"^br_[0-9a-f]{16}$")
 
 
-class Cancelled(Exception):
-    pass
-
-
-class Stopping(Exception):
-    pass
-
-
-class Runner:
+class Runner(ProcessGroupMixin):
     def __init__(self, directory, load_config, platforms, log=None):
         self.dir = Path(directory)
         self.path = self.dir / "builds.json"
@@ -280,12 +270,6 @@ class Runner:
         except (OSError, ValueError):
             pass
 
-    def _check(self):
-        if self.stopping:
-            raise Stopping()
-        if self.cancel_event.is_set():
-            raise Cancelled()
-
     def _execute(self, ref):
         rec = self.get(ref)
         out = self.out_dir(ref)
@@ -458,104 +442,6 @@ class Runner:
             note(f"Upload: submit.py exited with status {rc}")
             return False, f"the viewer refused the upload (submit.py exited with status {rc})"
         return True, None
-
-    # ─── processes ───
-
-    def _run(self, argv, cwd, env, sinks, timeout):
-        """Run argv in its own process group, copying stdout+stderr to sinks.
-
-        Returns (exit status or None, "exited" | "timeout"). Raises Cancelled /
-        Stopping after killing the group when the build is cancelled or the
-        plugin stops."""
-        self._check()
-        try:
-            proc = subprocess.Popen(argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-        except OSError as e:
-            for sink in sinks:
-                sink.write(f"cannot start {argv[0]}: {e}\n".encode())
-                sink.flush()
-            return 127, "exited"
-        with self.lock:
-            self.proc = proc
-        reader = threading.Thread(target=self._copy, args=(proc.stdout, sinks), daemon=True)
-        reader.start()
-        deadline = time.monotonic() + timeout
-        outcome, rc = "exited", None
-        try:
-            while True:
-                try:
-                    rc = proc.wait(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if self.stopping or self.cancel_event.is_set():
-                    self._kill_group(proc)
-                    outcome = "cancelled"
-                    break
-                if time.monotonic() > deadline:
-                    self._kill_group(proc)
-                    outcome = "timeout"
-                    break
-        finally:
-            # Anything the script left running in its group ends with the step.
-            self._signal_group(proc, signal.SIGKILL)
-            reader.join(5)
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-            with self.lock:
-                self.proc = None
-        if outcome == "exited" and rc is not None and rc < 0 and (
-                self.stopping or self.cancel_event.is_set()):
-            # The kill from cancel()/stop() beat the wait loop: the process
-            # died because we killed its group, not because the step ended.
-            outcome = "cancelled"
-        if outcome == "cancelled":
-            self._check()
-            raise Cancelled()
-        if outcome == "timeout":
-            for sink in sinks:
-                sink.write(f"\n==> killed: timed out after {_seconds(timeout)} s\n".encode())
-                sink.flush()
-        return rc, outcome
-
-    @staticmethod
-    def _copy(stream, sinks):
-        try:
-            while True:
-                chunk = os.read(stream.fileno(), 65536)
-                if not chunk:
-                    return
-                for sink in sinks:
-                    try:
-                        sink.write(chunk)
-                        sink.flush()
-                    except (OSError, ValueError):
-                        pass
-        except (OSError, ValueError):
-            return
-
-    @staticmethod
-    def _signal_group(proc, sig):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
-
-    def _kill_group(self, proc):
-        """SIGTERM the process group, SIGKILL after kill_grace seconds."""
-        self._signal_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=self.kill_grace)
-        except subprocess.TimeoutExpired:
-            pass
-        self._signal_group(proc, signal.SIGKILL)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
 
     def _prune_out(self):
         root = self.dir / "out"
