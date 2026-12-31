@@ -32,6 +32,7 @@ class State:
         self.git_requests = []          # (path, headers dict)
         self.repos = {}
         self.tree_page_size = 1000
+        self.max_response_items = 50    # Gitea's [api] MAX_RESPONSE_ITEMS: caps `limit`
         self.fail_user = None           # HTTP status for GET /user
         self.fail_blobs = False         # answer GET .../git/blobs/<sha> with 500
         self.blobs = {}                 # blob sha -> file text (files given with content)
@@ -111,7 +112,7 @@ class FakeGitea(BaseHTTPRequestHandler):
             return self.reply(200, {"full_name": repo, "default_branch": info["default"],
                                     "permissions": {"admin": False, "push": False, "pull": True}})
         if rest == ["branches"]:
-            page, limit = int(query["page"][0]), int(query["limit"][0])
+            page, limit = int(query["page"][0]), min(int(query["limit"][0]), st.max_response_items)
             names = list(branches)
             chunk = names[(page - 1) * limit:page * limit]
             return self.reply(200, [{"name": n, "commit": {"id": "abc"}, "protected": False} for n in chunk])

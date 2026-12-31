@@ -541,6 +541,22 @@ class RepoApiTests(PluginCase):
         pages = [c[2]["page"] for c in self.gs.calls if c[1].endswith("/branches")]
         self.assertEqual(pages, [["1"], ["2"]])
 
+    def test_branches_paged_when_gitea_caps_the_page_size(self):
+        # [api] MAX_RESPONSE_ITEMS = 20 on the server: every page holds 20 of
+        # the 62 branches, fewer than the 50 the plugin asks for.
+        self.gs.max_response_items = 20
+        status, body = self.call("GET", f"/repos/{REPO}/branches")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["branches"]), 62)
+        self.assertEqual(body["branches"][0], "master")
+        pages = [c[2]["page"] for c in self.gs.calls if c[1].endswith("/branches")]
+        self.assertEqual(pages, [["1"], ["2"], ["3"], ["4"]])
+
+    def test_branches_small_repo_stops_at_an_empty_page(self):
+        self.gs.add_repo("o/Small", {"master": ["README.md"], "dev": ["README.md"]})
+        status, body = self.call("GET", "/repos/o/Small/branches")
+        self.assertEqual((status, body["branches"]), (200, ["master", "dev"]))
+
     def test_branches_of_unknown_repo_is_404(self):
         status, body = self.call("GET", "/repos/blackjackfruit/Nope/branches")
         self.assertEqual((status, body["code"]), (404, "not_found"))

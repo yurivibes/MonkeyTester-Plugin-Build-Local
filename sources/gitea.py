@@ -188,12 +188,19 @@ def list_branches(cfg, repo):
     """{repo, default, branches}: every branch (paged), default first."""
     default = _default_branch(cfg, repo)
     names = []
+    page_size = None
     for page in range(1, BRANCH_MAX_PAGES + 1):
         status, payload = _get(cfg, f"{_repo_path(repo)}/branches", {"page": page, "limit": BRANCH_PAGE})
         if status != 200 or not isinstance(payload, list):
             raise refused("Listing branches failed", status, payload)
+        if not payload:
+            break
         names += [b["name"] for b in payload if isinstance(b, dict) and b.get("name") and b["name"] not in names]
-        if len(payload) < BRANCH_PAGE:
+        # Gitea caps `limit` at its [api] MAX_RESPONSE_ITEMS, which may be
+        # below BRANCH_PAGE: the first page's length is the real page size,
+        # and only a page shorter than that is the last one.
+        page_size = page_size or len(payload)
+        if len(payload) < page_size:
             break
     names.sort(key=lambda n: (n != default, n.lower()))
     return {"repo": repo, "default": default, "branches": names}
